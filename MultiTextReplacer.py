@@ -1,0 +1,7703 @@
+# Application: MultiTextReplacer - 複数行テキスト一括置換
+# Version: 1.0.0.0
+# Copyright (c) 2016-2026 しくいちの散歩道
+# License: GNU General Public License v3 (GNUv3)
+# Repository: https://github.com/shikuichi/MultiTextReplacer
+# Status: Archived / End of Development (Maintenance completed)
+# Note: No further updates, bug fixes, or support will be provided by the author.
+
+DEVELOPMENT_STATUS = "archived"  # 開発終了済み（現状渡し・各自改変可）
+
+import copy
+import csv
+import ctypes
+from ctypes import wintypes
+import datetime
+import fnmatch
+import json
+import math
+import os
+import re
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import tkinter as tk
+from tkinter import filedialog, ttk
+
+# File timestamp restoration attributes
+_FILE_WRITE_ATTRIBUTES = 0x0100
+_OPEN_EXISTING = 3
+_FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+_INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+_BACKUP_FOLDER_PREFIX = "mtr_bk_"
+_CONFIG_BASENAME = "multitext_replacer_config"
+_LOCATOR_FILENAME = "storage_location.db"
+_DEFAULT_SETTING_DIRNAME = "setting"
+
+# Pattern for emoji, supplementary plane, and environment-sensitive characters
+_EMOJI_PATTERN = re.compile(
+    "["
+    "\U0001F300-\U0001FAFF"
+    "\U00002600-\U000027BF"
+    "\U0001F1E6-\U0001F1FF"
+    "\U00010000-\U0010FFFF"
+    "]",
+    flags=re.UNICODE,
+)
+
+# Built-in syntax highlight definitions for 10 major languages
+CUSTOM_SYNTAX_SPECS: dict[str, dict] = {
+    "HTML": {
+        "label": "HTML",
+        "rules": [
+            {"name": "html_comment", "pattern": r"<!--[\s\S]*?-->", "fg": "#64748b", "bg": "#f1f5f9"},
+            {"name": "html_tag", "pattern": r"</?[A-Za-z0-9:-]+|/?\s*>", "fg": "#2563eb", "bold": True},
+            {"name": "html_attr_name", "pattern": r"\s([A-Za-z_:][-A-Za-z0-9_:.]*)(?=\s*=)", "group": 1, "fg": "#7c3aed"},
+            {"name": "html_attr_val", "pattern": r'=\s*("[^"]*"|\'[^\']*\')', "group": 1, "fg": "#059669"},
+            {"name": "html_entity", "pattern": r"&[A-Za-z0-9#]+;", "fg": "#d97706"},
+        ],
+    },
+    "CSS": {
+        "label": "CSS",
+        "rules": [
+            {"name": "css_comment", "pattern": r"/\*[\s\S]*?\*/", "fg": "#64748b", "bg": "#f1f5f9"},
+            {"name": "css_at_rule", "pattern": r"@[A-Za-z-]+", "fg": "#7c3aed", "bold": True},
+            {"name": "css_prop", "pattern": r"([A-Za-z-]+)\s*:", "group": 1, "fg": "#2563eb"},
+            {"name": "css_hex", "pattern": r"#[0-9A-Fa-f]{3,8}\b", "fg": "#059669"},
+            {"name": "css_string", "pattern": r'"[^"]*"|\'[^\']*\'', "fg": "#d97706"},
+        ],
+    },
+    "Python": {
+        "label": "Python",
+        "rules": [
+            {"name": "py_comment", "pattern": r"#[^\n]*", "fg": "#64748b"},
+            {"name": "py_string", "pattern": r'"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|"[^"\n]*"|\'[^ \'\n]*\'', "fg": "#059669"},
+            {"name": "py_keyword", "pattern": r"\b(def|class|return|if|elif|else|for|while|try|except|finally|with|as|import|from|pass|break|continue|lambda|yield|async|await|True|False|None|and|or|not|in|is)\b", "fg": "#2563eb", "bold": True},
+            {"name": "py_decorator", "pattern": r"@[A-Za-z_][A-Za-z0-9_.]*", "fg": "#7c3aed"},
+            {"name": "py_number", "pattern": r"\b\d+(?:_\d+)*(?:\.\d+)?\b", "fg": "#d97706"},
+        ],
+    },
+    "JavaScript": {
+        "label": "JavaScript",
+        "rules": [
+            {"name": "js_comment", "pattern": r"//[^\n]*|/\*[\s\S]*?\*/", "fg": "#64748b"},
+            {"name": "js_string", "pattern": r"`[\s\S]*?`|\"[^\"\n]*\"|'[^'\n]*'", "fg": "#059669"},
+            {"name": "js_keyword", "pattern": r"\b(const|let|var|function|return|if|else|for|while|switch|case|break|continue|try|catch|finally|throw|new|class|extends|import|export|from|default|async|await|true|false|null|undefined)\b", "fg": "#2563eb", "bold": True},
+            {"name": "js_number", "pattern": r"\b\d+(?:\.\d+)?\b", "fg": "#d97706"},
+        ],
+    },
+    "TypeScript": {
+        "label": "TypeScript",
+        "rules": [
+            {"name": "ts_comment", "pattern": r"//[^\n]*|/\*[\s\S]*?\*/", "fg": "#64748b"},
+            {"name": "ts_string", "pattern": r"`[\s\S]*?`|\"[^\"\n]*\"|'[^'\n]*'", "fg": "#059669"},
+            {"name": "ts_keyword", "pattern": r"\b(interface|type|enum|namespace|declare|readonly|public|private|protected|const|let|var|function|return|if|else|for|while|class|extends|implements|import|export|from|async|await|true|false|null|undefined)\b", "fg": "#2563eb", "bold": True},
+            {"name": "ts_type", "pattern": r":\s*([A-Za-z_][A-Za-z0-9_<>\[\]|& ]*)", "group": 1, "fg": "#7c3aed"},
+        ],
+    },
+    "JSON": {
+        "label": "JSON",
+        "rules": [
+            {"name": "json_key", "pattern": r'("(?:\\.|[^"\\])*")\s*:', "group": 1, "fg": "#2563eb", "bold": True},
+            {"name": "json_string", "pattern": r':\s*("(?:\\.|[^"\\])*")', "group": 1, "fg": "#059669"},
+            {"name": "json_literal", "pattern": r"\b(true|false|null)\b", "fg": "#7c3aed", "bold": True},
+            {"name": "json_number", "pattern": r"-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b", "fg": "#d97706"},
+        ],
+    },
+    "XML": {
+        "label": "XML",
+        "rules": [
+            {"name": "xml_comment", "pattern": r"<!--[\s\S]*?-->", "fg": "#64748b", "bg": "#f1f5f9"},
+            {"name": "xml_tag", "pattern": r"</?[A-Za-z0-9:._-]+|/?\s*>", "fg": "#2563eb", "bold": True},
+            {"name": "xml_attr", "pattern": r"\s([A-Za-z_:][-A-Za-z0-9_:.]*)(?=\s*=)", "group": 1, "fg": "#7c3aed"},
+            {"name": "xml_val", "pattern": r'=\s*("[^"]*"|\'[^\']*\')', "group": 1, "fg": "#059669"},
+        ],
+    },
+    "SQL": {
+        "label": "SQL",
+        "rules": [
+            {"name": "sql_comment", "pattern": r"--[^\n]*|/\*[\s\S]*?\*/", "fg": "#64748b"},
+            {"name": "sql_keyword", "pattern": r"(?i)\b(SELECT|INSERT|UPDATE|DELETE|FROM|WHERE|JOIN|LEFT|RIGHT|INNER|ON|GROUP|BY|ORDER|HAVING|LIMIT|CREATE|ALTER|DROP|TABLE|INDEX|VALUES|SET|INTO|AND|OR|NOT|NULL|AS|DISTINCT|CASE|WHEN|THEN|ELSE|END)\b", "fg": "#2563eb", "bold": True},
+            {"name": "sql_string", "pattern": r"'(?:''|[^'])*'", "fg": "#059669"},
+            {"name": "sql_number", "pattern": r"\b\d+(?:\.\d+)?\b", "fg": "#d97706"},
+        ],
+    },
+    "PHP": {
+        "label": "PHP",
+        "rules": [
+            {"name": "php_comment", "pattern": r"//[^\n]*|#[^\n]*|/\*[\s\S]*?\*/", "fg": "#64748b"},
+            {"name": "php_var", "pattern": r"\$[A-Za-z_][A-Za-z0-9_]*", "fg": "#7c3aed", "bold": True},
+            {"name": "php_keyword", "pattern": r"\b(function|class|public|private|protected|static|return|if|elseif|else|foreach|for|while|switch|case|break|echo|print|require|include|namespace|use|true|false|null)\b", "fg": "#2563eb", "bold": True},
+            {"name": "php_string", "pattern": r'"[^"\n]*"|\'[^\'\n]*\'', "fg": "#059669"},
+        ],
+    },
+    "Shell": {
+        "label": "Shell",
+        "rules": [
+            {"name": "sh_comment", "pattern": r"#[^\n]*", "fg": "#64748b"},
+            {"name": "sh_var", "pattern": r"\$\{?[A-Za-z0-9_]+\}?", "fg": "#7c3aed", "bold": True},
+            {"name": "sh_keyword", "pattern": r"\b(if|then|else|elif|fi|for|in|do|done|while|case|esac|function|return|export|local|echo|read|exit|set|unset)\b", "fg": "#2563eb", "bold": True},
+            {"name": "sh_string", "pattern": r'"[^"\n]*"|\'[^\'\n]*\'', "fg": "#059669"},
+        ],
+    },
+}
+
+
+def resolve_app_base_dir() -> str:
+    """アプリ本体（.exe または .py）があるフォルダを返す"""
+    onefile_parent = os.environ.get("NUITKA_ONEFILE_PARENT", "").strip()
+    if onefile_parent and os.path.isfile(onefile_parent):
+        return os.path.dirname(os.path.realpath(os.path.abspath(onefile_parent)))
+
+    if getattr(sys, "frozen", False):
+        if sys.executable and not is_temp_path(sys.executable):
+            return os.path.dirname(os.path.realpath(os.path.abspath(sys.executable)))
+
+    if sys.argv and sys.argv[0]:
+        argv0 = os.path.abspath(sys.argv[0])
+        if os.path.isfile(argv0) and not is_temp_path(argv0):
+            return os.path.dirname(os.path.realpath(argv0))
+
+    if not is_temp_path(__file__):
+        return os.path.dirname(os.path.realpath(os.path.abspath(__file__)))
+
+    return os.path.dirname(os.path.realpath(os.path.abspath(sys.executable)))
+
+
+def is_temp_path(path: str) -> bool:
+    """指定パスがシステムやユーザーのテンポラリ領域配下か判定"""
+    if not path:
+        return False
+    try:
+        abs_p = os.path.normcase(os.path.realpath(os.path.abspath(path)))
+        temp_roots = {
+            os.path.normcase(os.path.realpath(os.path.abspath(tempfile.gettempdir()))),
+        }
+        for env_key in ("TEMP", "TMP"):
+            env_val = os.environ.get(env_key, "").strip()
+            if env_val:
+                temp_roots.add(os.path.normcase(os.path.realpath(os.path.abspath(env_val))))
+        for root in temp_roots:
+            if not root:
+                continue
+            try:
+                common = os.path.commonpath([root, abs_p])
+                if common == root:
+                    return True
+            except ValueError:
+                continue
+    except OSError:
+        return False
+    return False
+
+
+def load_merged_syntax_specs(ext_file_path: str | None) -> tuple[dict[str, dict], str | None]:
+    """内蔵の10言語定義と外部JSON定義ファイルを統合して返す"""
+    merged = copy.deepcopy(CUSTOM_SYNTAX_SPECS)
+    raw_path = (ext_file_path or "").strip()
+    if not raw_path:
+        return merged, None
+
+    if not os.path.isfile(raw_path):
+        return merged, f"外部シンタックス定義ファイルが見つかりません:\n{raw_path}"
+
+    try:
+        with open(raw_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as exc:
+        return merged, f"外部シンタックス定義ファイルの読み込みに失敗しました:\n{exc}"
+
+    if not isinstance(data, dict):
+        return merged, "外部シンタックス定義のルートはオブジェクト形式（辞書）である必要があります。"
+
+    for lang_key, spec_val in data.items():
+        if not isinstance(lang_key, str) or not isinstance(spec_val, dict):
+            continue
+        rules_raw = spec_val.get("rules", [])
+        if not isinstance(rules_raw, list):
+            continue
+        valid_rules: list[dict] = []
+        for rule in rules_raw:
+            if not isinstance(rule, dict):
+                continue
+            pat = rule.get("pattern")
+            name = rule.get("name")
+            if not isinstance(pat, str) or not pat or not isinstance(name, str) or not name:
+                continue
+            try:
+                re.compile(pat)
+            except re.error:
+                continue
+            cleaned_rule = dict(rule)
+            valid_rules.append(cleaned_rule)
+
+        label = spec_val.get("label")
+        if not isinstance(label, str) or not label.strip():
+            label = lang_key.upper()
+
+        if lang_key in merged and spec_val.get("append", False):
+            merged[lang_key]["label"] = label
+            merged[lang_key]["rules"].extend(valid_rules)
+        else:
+            merged[lang_key] = {
+                "label": label,
+                "rules": valid_rules,
+            }
+
+    return merged, None
+
+
+def is_graphical_special_char(ch: str) -> str | None:
+    """絵文字や補助面文字・環境差の出やすい記号を判定し種別を返す"""
+    if not ch:
+        return None
+    if _EMOJI_PATTERN.match(ch):
+        return "emoji"
+    code = ord(ch)
+    if (0xE000 <= code <= 0xF8FF) or (0xF0000 <= code <= 0xFFFFD) or (0x100000 <= code <= 0x10FFFD):
+        return "ext_glyph"
+    if code in (0x2015, 0x2212, 0x301C, 0xFF5E, 0x00A2, 0x00A3, 0x00AC) or (0x2190 <= code <= 0x21FF):
+        return "ext_glyph"
+    return None
+
+
+class FileDateSnapshot:
+    """書き込み前のファイル日時スナップショット"""
+
+    def __init__(self, stat_result: os.stat_result):
+        self.atime_ns: int = stat_result.st_atime_ns
+        self.mtime_ns: int = stat_result.st_mtime_ns
+        self.ctime_ns: int = getattr(stat_result, "st_ctime_ns", stat_result.st_mtime_ns)
+
+
+def _ns_to_filetime(ns: int) -> wintypes.FILETIME:
+    """ナノ秒単位のタイムスタンプをファイル時刻構造体へ変換"""
+    epoch_as_filetime = 116444736000000000
+    intervals = epoch_as_filetime + (ns // 100)
+    return wintypes.FILETIME(intervals & 0xFFFFFFFF, (intervals >> 32) & 0xFFFFFFFF)
+
+
+def capture_file_dates(file_path: str) -> FileDateSnapshot:
+    """対象ファイルの現在の日時を取得"""
+    return FileDateSnapshot(os.stat(file_path))
+
+
+def restore_file_dates(
+    file_path: str,
+    snapshot: FileDateSnapshot,
+    preserve_mtime: bool = False,
+    preserve_ctime: bool = False,
+    preserve_atime: bool = False,
+) -> None:
+    """指定された設定に応じて更新日時（mtime）・作成日時（ctime）・アクセス日時（atime）を復元"""
+    if not preserve_mtime and not preserve_ctime and not preserve_atime:
+        return
+
+    cur_stat = os.stat(file_path)
+    target_atime_ns = snapshot.atime_ns if preserve_atime else cur_stat.st_atime_ns
+    target_mtime_ns = snapshot.mtime_ns if preserve_mtime else cur_stat.st_mtime_ns
+
+    if preserve_mtime or preserve_atime:
+        os.utime(file_path, ns=(target_atime_ns, target_mtime_ns))
+
+    if preserve_ctime and sys.platform == "win32":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.CreateFileW(
+            file_path,
+            _FILE_WRITE_ATTRIBUTES,
+            0,
+            None,
+            _OPEN_EXISTING,
+            _FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+        if handle != _INVALID_HANDLE_VALUE:
+            try:
+                ctime_ft = _ns_to_filetime(snapshot.ctime_ns)
+                atime_ft = _ns_to_filetime(target_atime_ns) if preserve_atime else None
+                mtime_ft = _ns_to_filetime(target_mtime_ns) if preserve_mtime else None
+                kernel32.SetFileTime(
+                    handle,
+                    ctypes.byref(ctime_ft),
+                    ctypes.byref(atime_ft) if atime_ft else None,
+                    ctypes.byref(mtime_ft) if mtime_ft else None,
+                )
+            finally:
+                kernel32.CloseHandle(handle)
+
+
+def enable_high_dpi_and_modern_window():
+    """高DPIスケーリングを有効化"""
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:
+                pass
+
+
+def apply_titlebar_color(win: tk.Misc, hex_color: str = "#ffffff"):
+    """タイトルバーの色をアプリ背景と合わせる"""
+    if sys.platform != "win32":
+        return
+    try:
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+        if not hwnd:
+            hwnd = win.winfo_id()
+        r = int(hex_color[1:3], 16)
+        g = int(hex_color[3:5], 16)
+        b = int(hex_color[5:7], 16)
+        colorref = ctypes.c_int(r | (g << 8) | (b << 16))
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            hwnd, 35, ctypes.byref(colorref), ctypes.sizeof(colorref)
+        )
+    except Exception:
+        pass
+
+
+class AntiAliasedCornerCache:
+    """スーパーサンプリングで滑らかな角丸パーツを生成・保持"""
+
+    _cache: dict[tuple, dict[str, tk.PhotoImage]] = {}
+
+    @staticmethod
+    def _hex_to_rgb(hex_col: str) -> tuple[int, int, int]:
+        h = hex_col.lstrip("#")
+        return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+
+    @staticmethod
+    def _rgb_to_hex(rgb: tuple[float, float, float]) -> str:
+        r = max(0, min(255, int(round(rgb[0]))))
+        g = max(0, min(255, int(round(rgb[1]))))
+        b = max(0, min(255, int(round(rgb[2]))))
+        return f"#{r:02x}{g:02x}{b:02x}"
+
+    @classmethod
+    def get_corners(
+        cls,
+        bg_outer: str,
+        bg_inner: str,
+        border_color: str,
+        radius: int,
+        border_width: float = 1.0,
+    ) -> dict[str, tk.PhotoImage]:
+        key = (bg_outer, bg_inner, border_color, radius, round(border_width, 2))
+        if key in cls._cache:
+            return cls._cache[key]
+
+        r = max(2, int(radius))
+        c_out = cls._hex_to_rgb(bg_outer)
+        c_in = cls._hex_to_rgb(bg_inner)
+        c_bd = cls._hex_to_rgb(border_color) if border_color else c_in
+
+        img_nw = tk.PhotoImage(width=r, height=r)
+        img_ne = tk.PhotoImage(width=r, height=r)
+        img_sw = tk.PhotoImage(width=r, height=r)
+        img_se = tk.PhotoImage(width=r, height=r)
+
+        sub_offsets = [0.125, 0.375, 0.625, 0.875]
+        inner_r = max(0.0, float(r) - border_width)
+
+        for y in range(r):
+            row_nw = []
+            row_ne = []
+            row_sw = []
+            row_se = []
+            for x in range(r):
+                acc_r = 0.0
+                acc_g = 0.0
+                acc_b = 0.0
+                for sy in sub_offsets:
+                    dy = float(r) - (float(y) + sy)
+                    for sx in sub_offsets:
+                        dx = float(r) - (float(x) + sx)
+                        dist = math.hypot(dx, dy)
+                        if dist <= inner_r:
+                            sr, sg, sb = c_in
+                        elif dist <= float(r):
+                            sr, sg, sb = c_bd
+                        else:
+                            sr, sg, sb = c_out
+                        acc_r += sr
+                        acc_g += sg
+                        acc_b += sb
+
+                hex_px = cls._rgb_to_hex((acc_r / 16.0, acc_g / 16.0, acc_b / 16.0))
+                row_nw.append(hex_px)
+                row_ne.insert(0, hex_px)
+                row_sw.append(hex_px)
+                row_se.insert(0, hex_px)
+
+            img_nw.put("{" + " ".join(row_nw) + "}", to=(0, y))
+            img_ne.put("{" + " ".join(row_ne) + "}", to=(0, y))
+            img_sw.put("{" + " ".join(row_sw) + "}", to=(0, r - 1 - y))
+            img_se.put("{" + " ".join(row_se) + "}", to=(0, r - 1 - y))
+
+        result = {"nw": img_nw, "ne": img_ne, "sw": img_sw, "se": img_se}
+        cls._cache[key] = result
+        return result
+
+
+def draw_smooth_rounded_box(
+    canvas: tk.Canvas,
+    width: int,
+    height: int,
+    radius: int,
+    bg_outer: str,
+    bg_inner: str,
+    border_color: str,
+    border_width: int = 1,
+    tag: str = "rbox",
+):
+    """四隅の角丸画像と直線を組み合わせて角丸ボックスを描画"""
+    canvas.delete(tag)
+    if width <= 2 or height <= 2:
+        return
+
+    r = max(2, min(int(radius), width // 2, height // 2))
+    bw = max(0, int(border_width))
+    bd = border_color if (border_color and bw > 0) else bg_inner
+    corners = AntiAliasedCornerCache.get_corners(
+        bg_outer, bg_inner, bd, r, border_width=float(bw)
+    )
+
+    canvas.create_rectangle(
+        r, bw, width - r, height - bw, fill=bg_inner, outline="", width=0, tags=tag
+    )
+    canvas.create_rectangle(
+        bw, r, r, height - r, fill=bg_inner, outline="", width=0, tags=tag
+    )
+    canvas.create_rectangle(
+        width - r, r, width - bw, height - r, fill=bg_inner, outline="", width=0, tags=tag
+    )
+
+    if bw > 0 and border_color:
+        canvas.create_rectangle(r, 0, width - r, bw, fill=bd, outline="", width=0, tags=tag)
+        canvas.create_rectangle(
+            r, height - bw, width - r, height, fill=bd, outline="", width=0, tags=tag
+        )
+        canvas.create_rectangle(0, r, bw, height - r, fill=bd, outline="", width=0, tags=tag)
+        canvas.create_rectangle(
+            width - bw, r, width, height - r, fill=bd, outline="", width=0, tags=tag
+        )
+
+    canvas.create_image(0, 0, image=corners["nw"], anchor="nw", tags=tag)
+    canvas.create_image(width - r, 0, image=corners["ne"], anchor="nw", tags=tag)
+    canvas.create_image(0, height - r, image=corners["sw"], anchor="nw", tags=tag)
+    canvas.create_image(width - r, height - r, image=corners["se"], anchor="nw", tags=tag)
+
+class ModernScrollbar(tk.Canvas):
+    """矢印ボタンのないピル型スクロールバー"""
+
+    def __init__(
+        self,
+        parent: tk.Widget,
+        orient: str = tk.VERTICAL,
+        command=None,
+        bg_track: str = "#f8fafc",
+        thumb_color: str = "#cbd5e1",
+        thumb_hover: str = "#94a3b8",
+        thumb_active: str = "#64748b",
+        thickness: int = 10,
+    ):
+        self.orient = orient
+        self.command = command
+        self.bg_track = bg_track
+        self.thumb_color = thumb_color
+        self.thumb_hover = thumb_hover
+        self.thumb_active = thumb_active
+        self.thickness = thickness
+
+        init_cfg = (
+            {"width": thickness} if orient == tk.VERTICAL else {"height": thickness}
+        )
+        super().__init__(
+            parent,
+            bg=bg_track,
+            highlightthickness=0,
+            bd=0,
+            **init_cfg,
+        )
+
+        self.first = 0.0
+        self.last = 1.0
+        self.hovered = False
+        self.dragging = False
+        self.drag_start_px = 0
+        self.drag_start_first = 0.0
+
+        self.bind("<Configure>", lambda e: self._redraw())
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<B1-Motion>", self._on_drag)
+        self.bind("<ButtonRelease-1>", self._on_release)
+
+    def set(self, first, last):
+        self.first = max(0.0, min(1.0, float(first)))
+        self.last = max(0.0, min(1.0, float(last)))
+        if self.winfo_manager() == "grid":
+            if self.last - self.first >= 0.999:
+                self.grid_remove()
+            else:
+                self.grid()
+        self._redraw()
+
+    def _on_enter(self, _):
+        self.hovered = True
+        self._redraw()
+
+    def _on_leave(self, _):
+        self.hovered = False
+        if not self.dragging:
+            self._redraw()
+
+    def _get_thumb_bounds(self) -> tuple[int, int, int]:
+        track_len = (
+            self.winfo_height() if self.orient == tk.VERTICAL else self.winfo_width()
+        )
+        if track_len <= 8:
+            return track_len, 0, track_len
+
+        pad = 2
+        usable = max(1, track_len - pad * 2)
+        span = max(0.0, min(1.0, self.last - self.first))
+        if span >= 0.999:
+            return track_len, pad, track_len - pad
+
+        min_thumb = 26
+        thumb_len = max(min_thumb, int(round(usable * span)))
+        thumb_len = min(usable, thumb_len)
+        max_offset = max(0, usable - thumb_len)
+        ratio = self.first / max(1e-6, (1.0 - span))
+        start_px = pad + int(round(max_offset * ratio))
+        return track_len, start_px, start_px + thumb_len
+
+    def _on_press(self, event):
+        if self.last - self.first >= 0.999 or not callable(self.command):
+            return
+        pos = event.y if self.orient == tk.VERTICAL else event.x
+        _, t_start, t_end = self._get_thumb_bounds()
+        if t_start <= pos <= t_end:
+            self.dragging = True
+            self.drag_start_px = pos
+            self.drag_start_first = self.first
+            self._redraw()
+        else:
+            direction = -1 if pos < t_start else 1
+            self.command("scroll", direction, "pages")
+
+    def _on_drag(self, event):
+        if not self.dragging or not callable(self.command):
+            return
+        pos = event.y if self.orient == tk.VERTICAL else event.x
+        track_len, t_start, t_end = self._get_thumb_bounds()
+        usable = max(1, track_len - 4)
+        thumb_len = max(1, t_end - t_start)
+        movable = max(1, usable - thumb_len)
+        span = self.last - self.first
+
+        delta_px = pos - self.drag_start_px
+        new_first = self.drag_start_first + (delta_px / movable) * (1.0 - span)
+        new_first = max(0.0, min(1.0 - span, new_first))
+        self.command("moveto", new_first)
+
+    def _on_release(self, _):
+        if self.dragging:
+            self.dragging = False
+            self._redraw()
+
+    def _redraw(self):
+        self.delete("all")
+        w = self.winfo_width()
+        h = self.winfo_height()
+        if w <= 2 or h <= 2:
+            return
+
+        if self.last - self.first >= 0.999:
+            return
+
+        color = (
+            self.thumb_active
+            if self.dragging
+            else (self.thumb_hover if self.hovered else self.thumb_color)
+        )
+
+        _, t_start, t_end = self._get_thumb_bounds()
+        inset = 2 if (self.hovered or self.dragging) else 3
+
+        if self.orient == tk.VERTICAL:
+            bw = max(4, w - inset * 2)
+            bh = max(8, t_end - t_start)
+            r = bw // 2
+            corners = AntiAliasedCornerCache.get_corners(
+                self.bg_track, color, color, r, border_width=0.0
+            )
+            x1 = inset
+            x2 = x1 + bw
+            y1 = t_start
+            y2 = y1 + bh
+            self.create_rectangle(x1, y1 + r, x2, y2 - r, fill=color, outline="", width=0)
+            self.create_rectangle(x1 + r, y1, x2 - r, y2, fill=color, outline="", width=0)
+            self.create_image(x1, y1, image=corners["nw"], anchor="nw")
+            self.create_image(x2 - r, y1, image=corners["ne"], anchor="nw")
+            self.create_image(x1, y2 - r, image=corners["sw"], anchor="nw")
+            self.create_image(x2 - r, y2 - r, image=corners["se"], anchor="nw")
+        else:
+            bh = max(4, h - inset * 2)
+            bw = max(8, t_end - t_start)
+            r = bh // 2
+            corners = AntiAliasedCornerCache.get_corners(
+                self.bg_track, color, color, r, border_width=0.0
+            )
+            x1 = t_start
+            x2 = x1 + bw
+            y1 = inset
+            y2 = y1 + bh
+            self.create_rectangle(x1 + r, y1, x2 - r, y2, fill=color, outline="", width=0)
+            self.create_rectangle(x1, y1 + r, x2, y2 - r, fill=color, outline="", width=0)
+            self.create_image(x1, y1, image=corners["nw"], anchor="nw")
+            self.create_image(x2 - r, y1, image=corners["ne"], anchor="nw")
+            self.create_image(x1, y2 - r, image=corners["sw"], anchor="nw")
+            self.create_image(x2 - r, y2 - r, image=corners["se"], anchor="nw")
+
+
+class RoundedCard(tk.Canvas):
+    """角丸カードコンテナ"""
+
+    def __init__(
+        self,
+        parent: tk.Widget,
+        bg_outer: str,
+        bg_card: str = "#ffffff",
+        border_color: str = "#e2e8f0",
+        radius: int = 12,
+        padding: int = 2,
+        **kwargs,
+    ):
+        super().__init__(
+            parent,
+            bg=bg_outer,
+            highlightthickness=0,
+            bd=0,
+            **kwargs,
+        )
+        self.bg_outer = bg_outer
+        self.bg_card = bg_card
+        self.border_color = border_color
+        self.radius = radius
+        self.padding = padding
+
+        self.inner = tk.Frame(self, bg=bg_card)
+        self._win_id = self.create_window(
+            padding + 1, padding + 1, window=self.inner, anchor="nw"
+        )
+        self.bind("<Configure>", self._on_resize)
+
+    def _on_resize(self, event):
+        w = event.width
+        h = event.height
+        if w <= 2 or h <= 2:
+            return
+        draw_smooth_rounded_box(
+            self,
+            width=w,
+            height=h,
+            radius=self.radius,
+            bg_outer=self.bg_outer,
+            bg_inner=self.bg_card,
+            border_color=self.border_color,
+            border_width=1,
+            tag="card_bg",
+        )
+        self.tag_lower("card_bg")
+        inset = self.padding + 1
+        fit_w = max(1, w - inset * 2)
+        fit_h = max(1, h - inset * 2)
+        self.coords(self._win_id, inset, inset)
+        self.itemconfigure(self._win_id, width=fit_w, height=fit_h)
+
+
+class RoundedField(tk.Canvas):
+    """フォーカス時に枠線が強調される角丸入力コンテナ"""
+
+    def __init__(
+        self,
+        parent: tk.Widget,
+        bg_outer: str,
+        bg_field: str = "#f8fafc",
+        border_color: str = "#cbd5e1",
+        focus_color: str = "#2563eb",
+        radius: int = 8,
+        height: int | None = 32,
+        pad_x: int = 8,
+        pad_y: int = 4,
+    ):
+        init_kwargs = {"height": height} if height is not None else {}
+        super().__init__(
+            parent,
+            bg=bg_outer,
+            highlightthickness=0,
+            bd=0,
+            **init_kwargs,
+        )
+        self.bg_outer = bg_outer
+        self.bg_field = bg_field
+        self.border_color = border_color
+        self.focus_color = focus_color
+        self.radius = radius
+        self.pad_x = pad_x
+        self.pad_y = pad_y
+        self.is_focused = False
+
+        self.inner = tk.Frame(self, bg=bg_field)
+        self._win_id = self.create_window(pad_x, pad_y, window=self.inner, anchor="nw")
+        self.bind("<Configure>", self._redraw)
+
+    def set_focus(self, focused: bool):
+        if self.is_focused != focused:
+            self.is_focused = focused
+            self._redraw()
+
+    def set_field_bg(self, bg_field: str):
+        self.bg_field = bg_field
+        self.inner.configure(bg=bg_field)
+        self._redraw()
+
+    def _redraw(self, _event=None):
+        w = self.winfo_width()
+        h = self.winfo_height()
+        if w <= 4 or h <= 4:
+            return
+        outline = self.focus_color if self.is_focused else self.border_color
+        bw = 2 if self.is_focused else 1
+        draw_smooth_rounded_box(
+            self,
+            width=w,
+            height=h,
+            radius=self.radius,
+            bg_outer=self.bg_outer,
+            bg_inner=self.bg_field,
+            border_color=outline,
+            border_width=bw,
+            tag="field_bg",
+        )
+        self.tag_lower("field_bg")
+        fit_w = max(1, w - self.pad_x * 2)
+        fit_h = max(1, h - self.pad_y * 2)
+        self.coords(self._win_id, self.pad_x, self.pad_y)
+        self.itemconfigure(self._win_id, width=fit_w, height=fit_h)
+
+
+class RoundedButton(tk.Canvas):
+    """角丸ボタン"""
+
+    def __init__(
+        self,
+        parent: tk.Widget,
+        text: str,
+        command,
+        bg_outer: str,
+        variant: str = "secondary",
+        width: int = 96,
+        height: int = 30,
+        radius: int = 8,
+        font=("Meiryo UI", 9),
+    ):
+        super().__init__(
+            parent,
+            width=width,
+            height=height,
+            bg=bg_outer,
+            highlightthickness=0,
+            bd=0,
+            cursor="hand2",
+        )
+        self.bg_outer = bg_outer
+        self.text = text
+        self.command = command
+        self.radius = radius
+        self.font = font
+        self.state = tk.NORMAL
+        self.hovered = False
+        self.pressed = False
+
+        if variant == "primary":
+            self.colors = {
+                "bg": "#2563eb",
+                "hover": "#1d4ed8",
+                "press": "#1e40af",
+                "fg": "#ffffff",
+                "border": "#2563eb",
+                "disabled_bg": "#93c5fd",
+                "disabled_fg": "#eff6ff",
+                "disabled_border": "#93c5fd",
+            }
+        elif variant == "success":
+            self.colors = {
+                "bg": "#059669",
+                "hover": "#047857",
+                "press": "#065f46",
+                "fg": "#ffffff",
+                "border": "#059669",
+                "disabled_bg": "#6ee7b7",
+                "disabled_fg": "#ecfdf5",
+                "disabled_border": "#6ee7b7",
+            }
+        elif variant == "subtle":
+            self.colors = {
+                "bg": "#f1f5f9",
+                "hover": "#e2e8f0",
+                "press": "#cbd5e1",
+                "fg": "#334155",
+                "border": "#e2e8f0",
+                "disabled_bg": "#f8fafc",
+                "disabled_fg": "#94a3b8",
+                "disabled_border": "#e2e8f0",
+            }
+        else:
+            self.colors = {
+                "bg": "#ffffff",
+                "hover": "#f1f5f9",
+                "press": "#e2e8f0",
+                "fg": "#1e293b",
+                "border": "#cbd5e1",
+                "disabled_bg": "#f8fafc",
+                "disabled_fg": "#94a3b8",
+                "disabled_border": "#e2e8f0",
+            }
+
+        self.bind("<Configure>", self._redraw)
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<ButtonRelease-1>", self._on_release)
+
+    def set_state(self, state: str):
+        self.state = state
+        self.configure(cursor="hand2" if state == tk.NORMAL else "arrow")
+        self._redraw()
+
+    def _on_enter(self, _):
+        if self.state == tk.NORMAL:
+            self.hovered = True
+            self._redraw()
+
+    def _on_leave(self, _):
+        self.hovered = False
+        self.pressed = False
+        self._redraw()
+
+    def _on_press(self, _):
+        if self.state == tk.NORMAL:
+            self.pressed = True
+            self._redraw()
+
+    def _on_release(self, event):
+        was_pressed = self.pressed
+        self.pressed = False
+        self._redraw()
+        if (
+            was_pressed
+            and self.state == tk.NORMAL
+            and 0 <= event.x <= self.winfo_width()
+            and 0 <= event.y <= self.winfo_height()
+        ):
+            if callable(self.command):
+                self.command()
+
+    def _redraw(self, _event=None):
+        w = self.winfo_width()
+        h = self.winfo_height()
+        if w <= 4 or h <= 4:
+            return
+        self.delete("all")
+
+        if self.state != tk.NORMAL:
+            bg = self.colors["disabled_bg"]
+            fg = self.colors["disabled_fg"]
+            bd = self.colors["disabled_border"]
+        elif self.pressed:
+            bg = self.colors["press"]
+            fg = self.colors["fg"]
+            bd = self.colors["border"]
+        elif self.hovered:
+            bg = self.colors["hover"]
+            fg = self.colors["fg"]
+            bd = self.colors["border"]
+        else:
+            bg = self.colors["bg"]
+            fg = self.colors["fg"]
+            bd = self.colors["border"]
+
+        bw = 0 if bg == bd else 1
+        draw_smooth_rounded_box(
+            self,
+            width=w,
+            height=h,
+            radius=self.radius,
+            bg_outer=self.bg_outer,
+            bg_inner=bg,
+            border_color=bd,
+            border_width=bw,
+            tag="btn_bg",
+        )
+        self.create_text(
+            w / 2.0,
+            h / 2.0,
+            text=self.text,
+            fill=fg,
+            font=self.font,
+        )
+
+
+class ModernCheckbutton(tk.Canvas):
+    """角丸チェックボックス付きのトグルラベル（無効化・グレーアウト対応）"""
+
+    def __init__(
+        self,
+        parent: tk.Widget,
+        text: str,
+        variable: tk.BooleanVar,
+        bg_outer: str = "#ffffff",
+        command=None,
+        font=("Meiryo UI", 9),
+        enabled: bool = True,
+        width: int | None = None,
+    ):
+        init_kw = {"width": width} if width is not None else {}
+        super().__init__(
+            parent,
+            height=24,
+            bg=bg_outer,
+            highlightthickness=0,
+            bd=0,
+            cursor="hand2" if enabled else "arrow",
+            **init_kw,
+        )
+        self.text = text
+        self.variable = variable
+        self.bg_outer = bg_outer
+        self.command = command
+        self.font = font
+        self.enabled = bool(enabled)
+        self.hovered = False
+
+        self.bind("<Configure>", lambda e: self._redraw())
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<ButtonRelease-1>", self._on_click)
+        self.variable.trace_add("write", lambda *_: self._redraw())
+
+    def set_enabled(self, enabled: bool):
+        self.enabled = bool(enabled)
+        if not self.enabled:
+            self.hovered = False
+        self.configure(cursor="hand2" if self.enabled else "arrow")
+        self._redraw()
+
+    def _on_enter(self, _):
+        if self.enabled:
+            self.hovered = True
+            self._redraw()
+
+    def _on_leave(self, _):
+        self.hovered = False
+        self._redraw()
+
+    def _on_click(self, _):
+        if not self.enabled:
+            return
+        self.variable.set(not self.variable.get())
+        if callable(self.command):
+            self.command()
+
+    def _redraw(self):
+        self.delete("all")
+        h = self.winfo_height()
+        if h <= 4:
+            return
+        box_size = 17
+        y1 = (h - box_size) // 2
+        x1 = 2
+        checked = self.variable.get()
+        r = 5
+        x2 = x1 + box_size
+        y2 = y1 + box_size
+
+        if not self.enabled:
+            fill = "#e2e8f0" if checked else "#f8fafc"
+            bd = "#cbd5e1"
+            bw = 0 if checked else 1
+            check_fg = "#94a3b8"
+            text_fg = "#94a3b8"
+        elif checked:
+            fill = "#1d4ed8" if self.hovered else "#2563eb"
+            bd = fill
+            bw = 0
+            check_fg = "#ffffff"
+            text_fg = "#0f172a"
+        else:
+            fill = "#f1f5f9" if self.hovered else "#ffffff"
+            bd = "#2563eb" if self.hovered else "#94a3b8"
+            bw = 1
+            check_fg = "#ffffff"
+            text_fg = "#0f172a"
+
+        corners = AntiAliasedCornerCache.get_corners(
+            self.bg_outer, fill, bd, r, border_width=float(bw)
+        )
+
+        self.create_rectangle(x1 + r, y1 + bw, x2 - r, y2 - bw, fill=fill, outline="", width=0)
+        self.create_rectangle(x1 + bw, y1 + r, x1 + r, y2 - r, fill=fill, outline="", width=0)
+        self.create_rectangle(x2 - r, y1 + r, x2 - bw, y2 - r, fill=fill, outline="", width=0)
+        if bw > 0:
+            self.create_rectangle(x1 + r, y1, x2 - r, y1 + bw, fill=bd, outline="", width=0)
+            self.create_rectangle(x1 + r, y2 - bw, x2 - r, y2, fill=bd, outline="", width=0)
+            self.create_rectangle(x1, y1 + r, x1 + bw, y2 - r, fill=bd, outline="", width=0)
+            self.create_rectangle(x2 - bw, y1 + r, x2, y2 - r, fill=bd, outline="", width=0)
+
+        self.create_image(x1, y1, image=corners["nw"], anchor="nw")
+        self.create_image(x2 - r, y1, image=corners["ne"], anchor="nw")
+        self.create_image(x1, y2 - r, image=corners["sw"], anchor="nw")
+        self.create_image(x2 - r, y2 - r, image=corners["se"], anchor="nw")
+
+        if checked:
+            self.create_line(
+                x1 + 4,
+                y1 + 9,
+                x1 + 7,
+                y1 + 12,
+                x1 + 13,
+                y1 + 5,
+                fill=check_fg,
+                width=2.0,
+                capstyle=tk.ROUND,
+                joinstyle=tk.ROUND,
+            )
+
+        self.create_text(
+            x2 + 8,
+            h / 2.0,
+            text=self.text,
+            anchor="w",
+            fill=text_fg,
+            font=self.font,
+        )
+
+
+class ModernPopupMenu(tk.Toplevel):
+    """角丸枠・サブメニュー展開対応ポップアップメニュー"""
+
+    _active_root_menu: "ModernPopupMenu | None" = None
+    _global_bind_installed = False
+
+    def __init__(
+        self,
+        master: tk.Misc,
+        items: list[dict],
+        on_close=None,
+        min_width: int = 200,
+        bg_outer: str = "#f3f5f9",
+        bg_card: str = "#ffffff",
+        hover_bg: str = "#eff6ff",
+        hover_fg: str = "#2563eb",
+        text_fg: str = "#1e293b",
+        disabled_fg: str = "#94a3b8",
+        sub_fg: str = "#94a3b8",
+        border_color: str = "#cbd5e1",
+        is_submenu: bool = False,
+    ):
+        super().__init__(master)
+        self.withdraw()
+        self.overrideredirect(True)
+        self.configure(bg=bg_outer)
+        self.attributes("-topmost", True)
+
+        self.on_close = on_close
+        self.bg_outer = bg_outer
+        self.bg_card = bg_card
+        self.hover_bg = hover_bg
+        self.hover_fg = hover_fg
+        self.text_fg = text_fg
+        self.disabled_fg = disabled_fg
+        self.sub_fg = sub_fg
+        self.border_color = border_color
+        self.is_submenu = is_submenu
+
+        self._closed = False
+        self._open_serial: int | None = None
+        self.child_submenu: ModernPopupMenu | None = None
+        self._sub_after_id: str | None = None
+
+        max_chars = 10
+        for it in items:
+            if it.get("type") != "separator":
+                lbl = it.get("label", "")
+                acc = it.get("accelerator", "")
+                max_chars = max(max_chars, len(lbl) * 2 + len(acc) + 6)
+        menu_w = max(min_width, min(420, max_chars * 8 + 34))
+
+        self.card = RoundedCard(
+            self,
+            bg_outer=bg_outer,
+            bg_card=bg_card,
+            border_color=border_color,
+            radius=10,
+            padding=1,
+            width=menu_w,
+        )
+        self.card.pack(fill=tk.BOTH, expand=True)
+
+        body = tk.Frame(self.card.inner, bg=bg_card, padx=5, pady=5)
+        body.pack(fill=tk.BOTH, expand=True)
+
+        total_h = 16
+        for it in items:
+            itype = it.get("type", "command")
+            if itype == "separator":
+                sep_wrap = tk.Frame(body, bg=bg_card, height=9)
+                sep_wrap.pack(fill=tk.X)
+                sep_wrap.pack_propagate(False)
+                tk.Frame(sep_wrap, height=1, bg="#e2e8f0").pack(
+                    fill=tk.X, padx=6, pady=4
+                )
+                total_h += 9
+                continue
+
+            row_h = 29
+            row_canvas = tk.Canvas(
+                body,
+                width=menu_w - 16,
+                height=row_h,
+                bg=bg_card,
+                highlightthickness=0,
+                bd=0,
+                cursor="arrow" if it.get("disabled") else "hand2",
+            )
+            row_canvas.pack(fill=tk.X, pady=1)
+            total_h += row_h + 2
+
+            self._setup_menu_row(row_canvas, it, menu_w - 16, row_h)
+
+        self.card.configure(height=total_h)
+        self.geometry(f"{menu_w}x{total_h}")
+
+    def _setup_menu_row(self, canvas: tk.Canvas, item: dict, w: int, h: int):
+        label = item.get("label", "")
+        accel = item.get("accelerator", "")
+        itype = item.get("type", "command")
+        disabled = bool(item.get("disabled", False))
+        selected_mark = bool(item.get("selected", False))
+        var: tk.BooleanVar | None = item.get("variable")
+        submenu_items: list[dict] | None = item.get("submenu")
+        cmd = item.get("command")
+
+        def render(hovered: bool):
+            canvas.delete("all")
+            active_hover = hovered and not disabled
+            if active_hover:
+                draw_smooth_rounded_box(
+                    canvas,
+                    width=w,
+                    height=h,
+                    radius=7,
+                    bg_outer=self.bg_card,
+                    bg_inner=self.hover_bg,
+                    border_color=self.hover_bg,
+                    border_width=0,
+                )
+
+            if disabled:
+                fg = self.disabled_fg
+                acc_fg = self.disabled_fg
+            elif active_hover:
+                fg = self.hover_fg
+                acc_fg = self.hover_fg
+            else:
+                fg = self.text_fg
+                acc_fg = self.sub_fg
+
+            is_checked = selected_mark or (
+                itype == "checkbutton" and var is not None and var.get()
+            )
+            if is_checked:
+                canvas.create_line(
+                    10,
+                    h / 2.0,
+                    13,
+                    h / 2.0 + 3,
+                    19,
+                    h / 2.0 - 4,
+                    fill="#2563eb" if not disabled else self.disabled_fg,
+                    width=2.0,
+                    capstyle=tk.ROUND,
+                    joinstyle=tk.ROUND,
+                )
+
+            text_x = 26 if (itype == "checkbutton" or selected_mark) else 12
+            canvas.create_text(
+                text_x,
+                h / 2.0,
+                text=label,
+                anchor="w",
+                fill=fg,
+                font=("Meiryo UI", 9, "bold" if selected_mark else "normal"),
+            )
+
+            if submenu_items is not None:
+                canvas.create_text(
+                    w - 10,
+                    h / 2.0,
+                    text="▸",
+                    anchor="e",
+                    fill=acc_fg,
+                    font=("Meiryo UI", 9),
+                )
+            elif accel:
+                canvas.create_text(
+                    w - 10,
+                    h / 2.0,
+                    text=accel,
+                    anchor="e",
+                    fill=acc_fg,
+                    font=("Consolas", 8),
+                )
+
+        render(False)
+
+        def on_enter(_e):
+            render(True)
+            if self._sub_after_id is not None:
+                self.after_cancel(self._sub_after_id)
+                self._sub_after_id = None
+
+            if submenu_items is not None and not disabled:
+                self._sub_after_id = self.after(
+                    140, lambda: self._open_child_submenu(canvas, submenu_items)
+                )
+            else:
+                self._close_child_submenu()
+
+        def on_leave(_e):
+            render(False)
+            if self._sub_after_id is not None:
+                self.after_cancel(self._sub_after_id)
+                self._sub_after_id = None
+
+        def on_click(_e):
+            if disabled:
+                return
+            if submenu_items is not None:
+                self._open_child_submenu(canvas, submenu_items)
+                return
+            ModernPopupMenu.close_all_active()
+            if itype == "checkbutton" and var is not None:
+                var.set(not var.get())
+            if callable(cmd):
+                self.master.after(10, cmd)
+
+        canvas.bind("<Enter>", on_enter)
+        canvas.bind("<Leave>", on_leave)
+        canvas.bind("<ButtonRelease-1>", on_click)
+
+    def _open_child_submenu(self, row_canvas: tk.Canvas, sub_items: list[dict]):
+        self._close_child_submenu()
+        if self._closed:
+            return
+        self.child_submenu = ModernPopupMenu(
+            self.master,
+            items=sub_items,
+            min_width=220,
+            bg_outer=self.bg_outer,
+            bg_card=self.bg_card,
+            is_submenu=True,
+        )
+        sx = row_canvas.winfo_rootx() + row_canvas.winfo_width() + 2
+        sy = row_canvas.winfo_rooty() - 4
+        self.child_submenu.show_at(sx, sy, parent_menu=self)
+
+    def _close_child_submenu(self):
+        if self.child_submenu is not None:
+            sub = self.child_submenu
+            self.child_submenu = None
+            sub.close()
+
+    def contains_widget(self, widget: tk.Misc) -> bool:
+        try:
+            top = widget.winfo_toplevel()
+            if top == self:
+                return True
+            if self.child_submenu is not None:
+                return self.child_submenu.contains_widget(widget)
+        except Exception:
+            pass
+        return False
+
+    def show_at(
+        self,
+        x: int,
+        y: int,
+        parent_menu: "ModernPopupMenu | None" = None,
+        event_serial: int | None = None,
+    ):
+        if not self.is_submenu:
+            ModernPopupMenu.close_all_active()
+            ModernPopupMenu._active_root_menu = self
+            self._open_serial = event_serial
+            self._install_global_click_handler()
+
+        self.update_idletasks()
+        w = self.winfo_reqwidth()
+        h = self.winfo_reqheight()
+        scr_w = self.winfo_screenwidth()
+        scr_h = self.winfo_screenheight()
+
+        if x + w > scr_w - 8:
+            if parent_menu is not None:
+                x = max(8, parent_menu.winfo_rootx() - w - 2)
+            else:
+                x = max(8, scr_w - w - 8)
+        if y + h > scr_h - 40:
+            y = max(8, scr_h - h - 40)
+
+        self.geometry(f"+{x}+{y}")
+        self.deiconify()
+        self.lift()
+        if not self.is_submenu:
+            self.focus_set()
+        self.bind("<Escape>", lambda _e: ModernPopupMenu.close_all_active())
+
+    def _install_global_click_handler(self):
+        if ModernPopupMenu._global_bind_installed:
+            return
+        ModernPopupMenu._global_bind_installed = True
+        root_win = self.winfo_toplevel().master or self.winfo_toplevel()
+
+        def on_any_click(event):
+            active = ModernPopupMenu._active_root_menu
+            if active is None:
+                return
+            if (
+                active._open_serial is not None
+                and getattr(event, "serial", None) == active._open_serial
+            ):
+                return
+            if active.contains_widget(event.widget):
+                return
+            ModernPopupMenu.close_all_active()
+
+        root_win.bind_all("<ButtonPress-1>", on_any_click, add="+")
+
+    @classmethod
+    def close_all_active(cls):
+        if cls._active_root_menu is not None:
+            m = cls._active_root_menu
+            cls._active_root_menu = None
+            m.close()
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        if ModernPopupMenu._active_root_menu is self:
+            ModernPopupMenu._active_root_menu = None
+        self._close_child_submenu()
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
+        if callable(self.on_close):
+            self.on_close()
+
+
+class ModernMenuBar(tk.Frame):
+    """ウィンドウ上部に配置するカスタムメニューバー"""
+
+    def __init__(
+        self,
+        root: tk.Tk,
+        menus: list[tuple[str, str, list[dict]]],
+        on_before_open=None,
+        bg_bar: str = "#ffffff",
+        border_bottom: str = "#e2e8f0",
+        popup_bg_outer: str = "#f3f5f9",
+    ):
+        super().__init__(root, bg=bg_bar, height=32)
+        self.root = root
+        self.bg_bar = bg_bar
+        self.popup_bg_outer = popup_bg_outer
+        self.on_before_open = on_before_open
+        self.active_popup: ModernPopupMenu | None = None
+        self.active_index: int | None = None
+        self.buttons: list[tuple[tk.Canvas, str, list[dict]]] = []
+
+        self.pack(side=tk.TOP, fill=tk.X)
+        self.pack_propagate(False)
+
+        inner = tk.Frame(self, bg=bg_bar)
+        inner.pack(side=tk.LEFT, padx=10, pady=3)
+
+        for idx, (title, accesskey, items) in enumerate(menus):
+            btn_w = max(72, len(title) * 10 + 18)
+            btn = tk.Canvas(
+                inner,
+                width=btn_w,
+                height=25,
+                bg=bg_bar,
+                highlightthickness=0,
+                bd=0,
+                cursor="hand2",
+            )
+            btn.pack(side=tk.LEFT, padx=2)
+            self.buttons.append((btn, title, items))
+            self._draw_tab(idx, hovered=False, active=False)
+
+            btn.bind("<Enter>", lambda _e, i=idx: self._on_tab_enter(i))
+            btn.bind("<Leave>", lambda _e, i=idx: self._on_tab_leave(i))
+            btn.bind("<ButtonPress-1>", lambda e, i=idx: self._on_tab_click(i, e))
+
+            if accesskey:
+                self.root.bind_all(
+                    f"<Alt-{accesskey.lower()}>",
+                    lambda e, i=idx: self._open_menu(i, e),
+                    add="+",
+                )
+
+        tk.Frame(root, height=1, bg=border_bottom).pack(side=tk.TOP, fill=tk.X)
+        self.root.bind("<Unmap>", lambda _e: self.close_popup(), add="+")
+
+    def _draw_tab(self, idx: int, hovered: bool, active: bool):
+        btn, title, _ = self.buttons[idx]
+        w = int(btn.cget("width"))
+        h = int(btn.cget("height"))
+        btn.delete("all")
+
+        if active:
+            fill = "#eff6ff"
+            fg = "#2563eb"
+        elif hovered:
+            fill = "#f1f5f9"
+            fg = "#0f172a"
+        else:
+            fill = self.bg_bar
+            fg = "#334155"
+
+        if active or hovered:
+            draw_smooth_rounded_box(
+                btn,
+                width=w,
+                height=h,
+                radius=6,
+                bg_outer=self.bg_bar,
+                bg_inner=fill,
+                border_color=fill,
+                border_width=0,
+            )
+
+        btn.create_text(
+            w / 2.0,
+            h / 2.0,
+            text=title,
+            fill=fg,
+            font=("Meiryo UI", 9, "bold" if active else "normal"),
+        )
+
+    def _on_tab_enter(self, idx: int):
+        if self.active_popup is not None and self.active_index != idx:
+            self._open_menu(idx)
+        elif self.active_index != idx:
+            self._draw_tab(idx, hovered=True, active=False)
+
+    def _on_tab_leave(self, idx: int):
+        if self.active_index != idx:
+            self._draw_tab(idx, hovered=False, active=False)
+
+    def _on_tab_click(self, idx: int, event=None):
+        if self.active_index == idx and self.active_popup is not None:
+            self.close_popup()
+        else:
+            self._open_menu(idx, event)
+
+    def _open_menu(self, idx: int, event=None):
+        if callable(self.on_before_open):
+            self.on_before_open()
+        self.close_popup()
+        btn, _, items = self.buttons[idx]
+        self.active_index = idx
+        self._draw_tab(idx, hovered=False, active=True)
+
+        x = btn.winfo_rootx()
+        y = btn.winfo_rooty() + btn.winfo_height() + 4
+
+        self.active_popup = ModernPopupMenu(
+            self.root,
+            items=items,
+            on_close=self._on_popup_closed,
+            bg_outer=self.popup_bg_outer,
+        )
+        serial = getattr(event, "serial", None) if event is not None else None
+        self.active_popup.show_at(x, y, event_serial=serial)
+
+    def _on_popup_closed(self):
+        prev = self.active_index
+        self.active_popup = None
+        self.active_index = None
+        if prev is not None:
+            self._draw_tab(prev, hovered=False, active=False)
+
+    def close_popup(self):
+        if self.active_popup is not None:
+            popup = self.active_popup
+            self.active_popup = None
+            popup.close()
+        ModernPopupMenu.close_all_active()
+
+
+class ModernSelectBox(RoundedField):
+    """ポップアップ選択ボックス（無効化・グレーアウト対応）"""
+
+    def __init__(
+        self,
+        parent: tk.Widget,
+        variable: tk.StringVar,
+        values: list[str],
+        on_change=None,
+        bg_outer: str = "#ffffff",
+        bg_field: str = "#f8fafc",
+        height: int = 30,
+        font=("Meiryo UI", 9),
+        enabled: bool = True,
+    ):
+        init_bg = bg_field if enabled else "#f1f5f9"
+        super().__init__(
+            parent,
+            bg_outer=bg_outer,
+            bg_field=init_bg,
+            radius=8,
+            height=height,
+            pad_x=8,
+            pad_y=3,
+        )
+        self.base_bg_field = bg_field
+        self.variable = variable
+        self.values = list(values)
+        self.on_change = on_change
+        self.font = font
+        self.enabled = bool(enabled)
+
+        self.display_canvas = tk.Canvas(
+            self.inner,
+            bg=init_bg,
+            highlightthickness=0,
+            bd=0,
+            cursor="hand2" if self.enabled else "arrow",
+        )
+        self.display_canvas.pack(fill=tk.BOTH, expand=True)
+        self.display_canvas.bind("<Configure>", lambda _e: self._render_text())
+        self.display_canvas.bind("<ButtonRelease-1>", self._open_dropdown)
+        self.variable.trace_add("write", lambda *_: self._render_text())
+
+    def set_enabled(self, enabled: bool):
+        self.enabled = bool(enabled)
+        target_bg = self.base_bg_field if self.enabled else "#f1f5f9"
+        if not self.enabled:
+            self.set_focus(False)
+        self.set_field_bg(target_bg)
+        self.display_canvas.configure(
+            bg=target_bg,
+            cursor="hand2" if self.enabled else "arrow",
+        )
+        self._render_text()
+
+    def set_values(self, values: list[str]):
+        self.values = list(values)
+
+    def _render_text(self):
+        c = self.display_canvas
+        w = c.winfo_width()
+        h = c.winfo_height()
+        if w <= 4 or h <= 4:
+            return
+        c.delete("all")
+        txt_color = "#0f172a" if self.enabled else "#94a3b8"
+        arrow_color = "#64748b" if self.enabled else "#cbd5e1"
+        c.create_text(
+            2,
+            h / 2.0,
+            text=self.variable.get(),
+            anchor="w",
+            fill=txt_color,
+            font=self.font,
+        )
+        c.create_text(
+            w - 4,
+            h / 2.0,
+            text="▾",
+            anchor="e",
+            fill=arrow_color,
+            font=("Meiryo UI", 9),
+        )
+
+    def _open_dropdown(self, event=None):
+        if not self.enabled:
+            return
+        self.set_focus(True)
+        current_val = self.variable.get()
+        items = []
+        for val in self.values:
+            items.append(
+                {
+                    "label": val,
+                    "selected": (val == current_val),
+                    "command": lambda v=val: self._select_value(v),
+                }
+            )
+        popup = ModernPopupMenu(
+            self.winfo_toplevel(),
+            items=items,
+            min_width=max(160, self.winfo_width()),
+            on_close=lambda: self.set_focus(False),
+        )
+        serial = getattr(event, "serial", None) if event is not None else None
+        popup.show_at(
+            self.winfo_rootx(),
+            self.winfo_rooty() + self.winfo_height() + 3,
+            event_serial=serial,
+        )
+
+    def _select_value(self, value: str):
+        self.variable.set(value)
+        if callable(self.on_change):
+            self.on_change()
+
+
+class ModernComboInput(RoundedField):
+    """直接入力と履歴選択を兼ね備えた入力ボックス"""
+
+    def __init__(
+        self,
+        parent: tk.Widget,
+        variable: tk.StringVar,
+        values: list[str] | None = None,
+        on_change=None,
+        bg_outer: str = "#ffffff",
+        bg_field: str = "#f8fafc",
+        height: int = 30,
+        font=("Meiryo UI", 9),
+    ):
+        super().__init__(
+            parent,
+            bg_outer=bg_outer,
+            bg_field=bg_field,
+            radius=8,
+            height=height,
+            pad_x=8,
+            pad_y=3,
+        )
+        self.variable = variable
+        self.values = list(values) if values else []
+        self.on_change = on_change
+
+        self.entry = tk.Entry(
+            self.inner,
+            textvariable=variable,
+            font=font,
+            bg=bg_field,
+            fg="#0f172a",
+            insertbackground="#2563eb",
+            selectbackground="#bfdbfe",
+            selectforeground="#0f172a",
+            bd=0,
+            highlightthickness=0,
+        )
+        self.entry.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.entry.bind("<FocusIn>", lambda _e: self.set_focus(True))
+        self.entry.bind("<FocusOut>", lambda _e: self.set_focus(False))
+
+        self.arrow_btn = tk.Canvas(
+            self.inner,
+            width=20,
+            height=height - 6,
+            bg=bg_field,
+            highlightthickness=0,
+            bd=0,
+            cursor="hand2",
+        )
+        self.arrow_btn.pack(side=tk.RIGHT, padx=(2, 0))
+        self._draw_arrow(False)
+
+        self.arrow_btn.bind("<Enter>", lambda _e: self._draw_arrow(True))
+        self.arrow_btn.bind("<Leave>", lambda _e: self._draw_arrow(False))
+        self.arrow_btn.bind("<ButtonRelease-1>", self._open_history)
+
+    def _draw_arrow(self, hovered: bool):
+        c = self.arrow_btn
+        w = int(c.cget("width"))
+        h = int(c.cget("height"))
+        c.delete("all")
+        if hovered:
+            draw_smooth_rounded_box(
+                c,
+                width=w,
+                height=h,
+                radius=5,
+                bg_outer=self.bg_field,
+                bg_inner="#e2e8f0",
+                border_color="#e2e8f0",
+                border_width=0,
+            )
+        c.create_text(
+            w / 2.0,
+            h / 2.0,
+            text="▾",
+            fill="#2563eb" if hovered else "#64748b",
+            font=("Meiryo UI", 9),
+        )
+
+    def set_values(self, values: list[str]):
+        self.values = list(values)
+
+    def _open_history(self, event=None):
+        self.set_focus(True)
+        if not self.values:
+            items = [{"label": "（履歴はまだありません）", "disabled": True}]
+        else:
+            current_val = self.variable.get()
+            items = [
+                {
+                    "label": val,
+                    "selected": (val == current_val),
+                    "command": lambda v=val: self._pick_history(v),
+                }
+                for val in self.values
+            ]
+        popup = ModernPopupMenu(
+            self.winfo_toplevel(),
+            items=items,
+            min_width=max(200, self.winfo_width()),
+            on_close=lambda: self.set_focus(False),
+        )
+        serial = getattr(event, "serial", None) if event is not None else None
+        popup.show_at(
+            self.winfo_rootx(),
+            self.winfo_rooty() + self.winfo_height() + 3,
+            event_serial=serial,
+        )
+
+    def _pick_history(self, val: str):
+        self.variable.set(val)
+        self.entry.focus_set()
+        self.entry.icursor(tk.END)
+        if callable(self.on_change):
+            self.on_change()
+
+
+class ModernDialog(tk.Toplevel):
+    """通知・確認用ダイアログ"""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        title: str,
+        message: str,
+        kind: str = "info",
+        confirm_text: str = "OK",
+        cancel_text: str | None = None,
+        confirm_variant: str = "primary",
+    ):
+        super().__init__(parent)
+        self.withdraw()
+        self.title(title)
+        self.resizable(False, False)
+        self.configure(bg="#ffffff")
+        self.transient(parent.winfo_toplevel())
+        self.grab_set()
+        apply_titlebar_color(self, "#ffffff")
+
+        self.result = False
+
+        badge_map = {
+            "info": ("i", "#eff6ff", "#2563eb"),
+            "success": ("✓", "#ecfdf5", "#059669"),
+            "warning": ("!", "#fffbeb", "#d97706"),
+            "error": ("×", "#fef2f2", "#dc2626"),
+            "question": ("?", "#eff6ff", "#2563eb"),
+        }
+        symbol, badge_bg, badge_fg = badge_map.get(kind, badge_map["info"])
+
+        outer = tk.Frame(self, bg="#ffffff", padx=22, pady=18)
+        outer.pack(fill=tk.BOTH, expand=True)
+
+        top_row = tk.Frame(outer, bg="#ffffff")
+        top_row.pack(fill=tk.BOTH, expand=True)
+
+        badge = tk.Canvas(top_row, width=36, height=36, bg="#ffffff", highlightthickness=0, bd=0)
+        badge.pack(side=tk.LEFT, anchor="n", padx=(0, 14))
+        draw_smooth_rounded_box(
+            badge,
+            width=36,
+            height=36,
+            radius=18,
+            bg_outer="#ffffff",
+            bg_inner=badge_bg,
+            border_color=badge_bg,
+            border_width=0,
+        )
+        badge.create_text(
+            18, 18, text=symbol, fill=badge_fg, font=("Meiryo UI", 13, "bold")
+        )
+
+        msg_lbl = tk.Label(
+            top_row,
+            text=message,
+            justify=tk.LEFT,
+            anchor="w",
+            wraplength=460,
+            bg="#ffffff",
+            fg="#0f172a",
+            font=("Meiryo UI", 9),
+        )
+        msg_lbl.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        btn_row = tk.Frame(outer, bg="#ffffff")
+        btn_row.pack(fill=tk.X, pady=(18, 0))
+
+        if cancel_text:
+            RoundedButton(
+                btn_row,
+                text=cancel_text,
+                command=self._on_cancel,
+                bg_outer="#ffffff",
+                variant="secondary",
+                width=88,
+                height=30,
+                radius=8,
+            ).pack(side=tk.RIGHT, padx=(8, 0))
+
+        RoundedButton(
+            btn_row,
+            text=confirm_text,
+            command=self._on_confirm,
+            bg_outer="#ffffff",
+            variant=confirm_variant,
+            width=88,
+            height=30,
+            radius=8,
+            font=("Meiryo UI", 9, "bold"),
+        ).pack(side=tk.RIGHT)
+
+        self.bind("<Return>", lambda _e: self._on_confirm())
+        self.bind("<Escape>", lambda _e: self._on_cancel() if cancel_text else self._on_confirm())
+        self.protocol("WM_DELETE_WINDOW", self._on_cancel if cancel_text else self._on_confirm)
+
+        self.update_idletasks()
+        p_win = parent.winfo_toplevel()
+        px = p_win.winfo_rootx() + (p_win.winfo_width() - self.winfo_reqwidth()) // 2
+        py = p_win.winfo_rooty() + (p_win.winfo_height() - self.winfo_reqheight()) // 2
+        self.geometry(f"+{max(20, px)}+{max(20, py)}")
+        self.deiconify()
+        self.focus_set()
+
+    def _on_confirm(self):
+        self.result = True
+        self.destroy()
+
+    def _on_cancel(self):
+        self.result = False
+        self.destroy()
+
+    @classmethod
+    def show_info(cls, parent: tk.Misc, title: str, message: str):
+        dlg = cls(parent, title, message, kind="info", confirm_text="OK", confirm_variant="primary")
+        parent.wait_window(dlg)
+
+    @classmethod
+    def show_success(cls, parent: tk.Misc, title: str, message: str):
+        dlg = cls(
+            parent, title, message, kind="success", confirm_text="OK", confirm_variant="success"
+        )
+        parent.wait_window(dlg)
+
+    @classmethod
+    def show_warning(cls, parent: tk.Misc, title: str, message: str):
+        dlg = cls(
+            parent, title, message, kind="warning", confirm_text="OK", confirm_variant="primary"
+        )
+        parent.wait_window(dlg)
+
+    @classmethod
+    def show_error(cls, parent: tk.Misc, title: str, message: str):
+        dlg = cls(
+            parent, title, message, kind="error", confirm_text="OK", confirm_variant="primary"
+        )
+        parent.wait_window(dlg)
+
+    @classmethod
+    def ask_yes_no(
+        cls,
+        parent: tk.Misc,
+        title: str,
+        message: str,
+        confirm_text: str = "はい",
+        cancel_text: str = "いいえ",
+        variant: str = "primary",
+    ) -> bool:
+        dlg = cls(
+            parent,
+            title,
+            message,
+            kind="question",
+            confirm_text=confirm_text,
+            cancel_text=cancel_text,
+            confirm_variant=variant,
+        )
+        parent.wait_window(dlg)
+        return dlg.result
+
+
+class MultiTextReplacerApp:
+    BG_APP = "#f3f5f9"
+    BG_CARD = "#ffffff"
+    BG_SURFACE = "#f8fafc"
+    BG_BADGE = "#eff6ff"
+    BORDER_SOFT = "#e2e8f0"
+    BORDER_INPUT = "#cbd5e1"
+    DIVIDER_COLOR = "#cbd5e1"
+    TEXT_MAIN = "#0f172a"
+    TEXT_SUB = "#64748b"
+    ACCENT_BLUE = "#2563eb"
+    ACCENT_GREEN = "#059669"
+
+    ENCODING_OPTIONS = ["自動判別", "UTF-8", "UTF-8 (BOM付)", "Shift_JIS (CP932)", "EUC-JP"]
+    NEWLINE_OPTIONS = ["変更しない", "CRLF (Windows)", "LF (Unix/Mac)", "CR (旧Mac)"]
+    ZERO_ROW_OPTIONS = ["未変更として残す", "一覧から除外する"]
+    STORAGE_FORMAT_OPTIONS = ["DB（.db / SQLite）", "JSON（.json）"]
+    WEB_FILTER_PRESETS = [
+        "*.html;*.htm;*.css;*.js;*.ts;*.json",
+        "*.html;*.htm;*.css;*.js",
+        "*.html;*.php;*.css;*.js",
+        "*.json;*.xml;*.svg;*.txt",
+        "*.txt;*.csv;*.md",
+        "*.*",
+    ]
+    EXCLUDE_PRESETS = [
+        "node_modules;.git;.svn;dist;build",
+        "node_modules;.git",
+        ".git;.svn",
+        "",
+    ]
+
+    DEFAULT_WINDOW_GEOMETRY = "1020x760+156+156"
+    DEFAULT_WINDOW_ZOOMED = "1"
+    DEFAULT_RIGHT_PANED_SASH = "276"
+    DEFAULT_TEXT_PANED_RATIO = 0.5
+    DEFAULT_AUTO_SIZER = "0"
+    DEFAULT_AUTO_SAVE_TEXTS = "0"
+    DEFAULT_AUTO_SAVE_LAYOUT = "0"
+    DEFAULT_SUB_ENABLED = "1"
+    DEFAULT_PRESERVE_DATES = "0"
+    DEFAULT_PRESERVE_MTIME = "0"
+    DEFAULT_PRESERVE_CTIME = "0"
+    DEFAULT_PRESERVE_ATIME = "0"
+    DEFAULT_PREVIEW_BEFORE_REPLACE = "1"
+    DEFAULT_CONFIRM_SEARCH = "1"
+    DEFAULT_CONFIRM_REPLACE = "1"
+    DEFAULT_SYNC_TEXT_SCROLL = "1"
+    DEFAULT_ZERO_ROW_MODE = "未変更として残す"
+    DEFAULT_HISTORY_LIMIT = "15"
+    DEFAULT_BACKUP_ENABLED = "0"
+    DEFAULT_BACKUP_MAX_GENS = "10"
+    DEFAULT_SYNTAX_ENABLED = "0"
+    DEFAULT_SYNTAX_LANG = "HTML"
+    DEFAULT_SYNTAX_EXT_PATH = ""
+    DEFAULT_SPECIAL_GLYPH_ENABLED = "1"
+    DEFAULT_EDITOR_FONT_SIZE = 10
+    DEFAULT_STORAGE_FORMAT = "db"
+    DEFAULT_CUSTOM_STORAGE_PATH = ""
+    DEFAULT_FILTER = "*.html;*.htm;*.css;*.js;*.ts;*.json"
+    DEFAULT_EXCLUDE = "node_modules;.git;.svn;dist;build"
+    DEFAULT_ENCODING = "自動判別"
+    DEFAULT_NEWLINE = "変更しない"
+    DEFAULT_COL_WIDTH_CHECK = 52
+
+    ALL_COLUMNS = [
+        ("status", "状態", 76, "center"),
+        ("filename", "ファイル名", 210, "w"),
+        ("path", "パス", 430, "w"),
+        ("count", "個数", 74, "e"),
+        ("encoding", "文字コード", 112, "center"),
+        ("newline", "改行コード", 88, "center"),
+    ]
+    DEFAULT_VISIBLE_COLS = ["status", "filename", "path", "count"]
+
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.root.title("MultiTextReplacer - 複数行テキスト一括置換")
+        self.root.geometry(self.DEFAULT_WINDOW_GEOMETRY)
+        self.root.minsize(860, 640)
+        self.root.configure(bg=self.BG_APP)
+
+        apply_titlebar_color(self.root, self.BG_CARD)
+
+        self.app_base_dir = resolve_app_base_dir()
+        self._apply_app_icon()
+
+        self.default_settings_dir = os.path.normpath(
+            os.path.join(self.app_base_dir, _DEFAULT_SETTING_DIRNAME)
+        )
+        self.storage_locator_path = os.path.normpath(
+            os.path.join(self.default_settings_dir, _LOCATOR_FILENAME)
+        )
+
+        self.storage_consent_granted = False
+        self.is_first_run = False
+        self.storage_format = self.DEFAULT_STORAGE_FORMAT
+        self.custom_storage_path = self.DEFAULT_CUSTOM_STORAGE_PATH
+        self.storage_path = self._default_file_for_format(self.storage_format)
+        self._mem_settings: dict[str, str] = {}
+        self._mem_history: dict[str, list[tuple[str, float]]] = {}
+        self._mem_presets: dict[str, dict] = {}
+
+        self._is_loading_ui = True
+        self._text_save_after_id: str | None = None
+        self._layout_save_after_id: str | None = None
+        self._highlight_after_ids: dict[str, str] = {}
+        self._last_editable_widget: tk.Misc | None = None
+        self._is_syncing_scroll = False
+        self._last_tree_width: int | None = None
+
+        self.stop_event = threading.Event()
+        self.is_running = False
+        self.item_data: dict[str, dict] = {}
+        self.last_anchor_item: str | None = None
+
+        self.is_loading_anim = False
+        self.anim_phase = 0.0
+        self.anim_after_id: str | None = None
+
+        self.col_dividers: list[tk.Frame] = []
+
+        self.exec_option_enabled = False
+        self.exec_program_path = ""
+        self.exec_extra_args = ""
+        self.backup_enabled = False
+        self.backup_dir_path = ""
+        self.backup_max_gens = int(self.DEFAULT_BACKUP_MAX_GENS)
+        self.syntax_highlight_enabled = False
+        self.syntax_language = self.DEFAULT_SYNTAX_LANG
+        self.syntax_ext_file_path = self.DEFAULT_SYNTAX_EXT_PATH
+        self.active_syntax_specs: dict[str, dict] = copy.deepcopy(CUSTOM_SYNTAX_SPECS)
+        self.special_glyph_enabled = True
+        self.editor_font_size = self.DEFAULT_EDITOR_FONT_SIZE
+        self.preview_before_replace = True
+        self.confirm_search = True
+        self.confirm_replace = True
+        self.sync_text_scroll = True
+        self.zero_row_mode = self.DEFAULT_ZERO_ROW_MODE
+        self.history_limit = int(self.DEFAULT_HISTORY_LIMIT)
+
+        self.auto_sizer_var = tk.BooleanVar(value=False)
+        self.auto_save_texts_var = tk.BooleanVar(value=False)
+        self.auto_save_layout_var = tk.BooleanVar(value=False)
+        self.preserve_dates_var = tk.BooleanVar(value=False)
+        self.preserve_mtime_var = tk.BooleanVar(value=False)
+        self.preserve_ctime_var = tk.BooleanVar(value=False)
+        self.preserve_atime_var = tk.BooleanVar(value=False)
+        self.visible_columns: list[str] = list(self.DEFAULT_VISIBLE_COLS)
+        self.saved_col_widths: dict[str, int] = {}
+
+        self._init_storage_with_consent()
+        self._load_settings()
+
+        self._setup_styles()
+        self._create_checkbox_images()
+        self._build_menubar()
+        self._build_ui()
+        self._apply_visible_columns()
+        self._restore_ui_state()
+        self._bind_shortcuts_and_context_menus()
+        self._load_history_to_combos()
+        self._refresh_undo_redo_buttons()
+        self._apply_text_decorations_all()
+
+        self._is_loading_ui = False
+        self._apply_app_icon()
+        self.root.after(200, self._apply_app_icon)
+        self.root.protocol("WM_DELETE_WINDOW", self.on_exit)
+        self.root.bind(
+            lambda _e: self.root.after_idle(self._apply_app_icon),
+            add="+",
+        )
+
+    def _sanitize_storage_path(self, path_str: str) -> str:
+        """テンポラリ領域のパスを除外し、問題なければ正規化したパスを返す"""
+        cleaned = (path_str or "").strip()
+        if not cleaned:
+            return ""
+        if is_temp_path(cleaned):
+            return ""
+        return os.path.normpath(cleaned)
+
+    def _resolve_app_icon_path(self) -> str | None:
+        script_dir = os.path.dirname(os.path.realpath(os.path.abspath(__file__)))
+        candidates = [
+            os.path.join(self.app_base_dir, "app.ico"),
+            os.path.join(script_dir, "app.ico"),
+            os.path.join(getattr(sys, "_MEIPASS", script_dir), "app.ico"),
+        ]
+        seen: set[str] = set()
+        for path in candidates:
+            norm = os.path.normpath(path)
+            key = os.path.normcase(norm)
+            if key in seen:
+                continue
+            seen.add(key)
+            if os.path.isfile(norm):
+                return norm
+        return None
+
+    def _apply_app_icon(self):
+        icon_path = self._resolve_app_icon_path()
+        if not icon_path:
+            return
+        try:
+            self.root.iconbitmap(default=icon_path)
+        except tk.TclError:
+            try:
+                self.root.iconbitmap(icon_path)
+            except tk.TclError:
+                pass
+
+    def _default_file_for_format(self, fmt: str, folder: str | None = None) -> str:
+        target_folder = os.path.normpath(folder or self.default_settings_dir)
+        fmt_norm = self._normalize_storage_format(fmt)
+        ext = "json" if fmt_norm == "json" else "db"
+        return os.path.normpath(os.path.join(target_folder, f"{_CONFIG_BASENAME}.{ext}"))
+
+    @staticmethod
+    def _normalize_storage_format(fmt: str | None) -> str:
+        val = (fmt or "").strip().lower()
+        if "json" in val:
+            return "json"
+        return "db"
+
+    def _storage_label_for_format(self, fmt: str | None) -> str:
+        return "JSON（.json）" if self._normalize_storage_format(fmt) == "json" else "DB（.db / SQLite）"
+
+    def _get_active_storage_format(self) -> str:
+        return self._normalize_storage_format(self.storage_format)
+
+    def _resolve_storage_file_path(self, fmt: str, custom_path: str) -> str:
+        fmt_clean = self._normalize_storage_format(fmt)
+        raw = self._sanitize_storage_path(custom_path)
+        if not raw:
+            return self._default_file_for_format(fmt_clean, self.default_settings_dir)
+
+        if not os.path.isabs(raw):
+            norm = os.path.normpath(os.path.join(self.app_base_dir, raw))
+        else:
+            norm = os.path.normpath(raw)
+
+        if is_temp_path(norm):
+            return self._default_file_for_format(fmt_clean, self.default_settings_dir)
+
+        if os.path.isdir(norm) or custom_path.strip().endswith(("/", "\\")):
+            ext = "json" if fmt_clean == "json" else "db"
+            return os.path.normpath(os.path.join(norm, f"{_CONFIG_BASENAME}.{ext}"))
+
+        root_no_ext, ext_cur = os.path.splitext(norm)
+        desired_ext = ".json" if fmt_clean == "json" else ".db"
+        if ext_cur.lower() in (".db", ".json"):
+            return os.path.normpath(root_no_ext + desired_ext)
+        return os.path.normpath(norm + desired_ext)
+
+    def _read_storage_locator(self) -> tuple[str | None, str | None, str]:
+        if not os.path.isfile(self.storage_locator_path):
+            return None, None, ""
+        try:
+            with sqlite3.connect(self.storage_locator_path) as conn:
+                rows = dict(conn.execute("SELECT key, value FROM locator").fetchall())
+            fmt_raw = rows.get("storage_format")
+            cpath = self._sanitize_storage_path(rows.get("custom_storage_path", ""))
+            spath_raw = self._sanitize_storage_path(rows.get("storage_path", ""))
+            if fmt_raw:
+                fmt_clean = self._normalize_storage_format(fmt_raw)
+                resolved = self._resolve_storage_file_path(fmt_clean, cpath or spath_raw)
+                if os.path.isfile(resolved) and not is_temp_path(resolved):
+                    return fmt_clean, resolved, cpath
+                if spath_raw and os.path.isfile(spath_raw) and not is_temp_path(spath_raw):
+                    return fmt_clean, os.path.normpath(spath_raw), cpath
+        except sqlite3.Error:
+            pass
+        return None, None, ""
+
+    def _write_storage_locator(self):
+        if not self.storage_consent_granted:
+            return
+        if is_temp_path(self.storage_locator_path) or is_temp_path(self.storage_path):
+            return
+        try:
+            parent = os.path.dirname(self.storage_locator_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with sqlite3.connect(self.storage_locator_path) as conn:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS locator (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+                )
+                conn.executemany(
+                    "INSERT OR REPLACE INTO locator (key, value) VALUES (?, ?)",
+                    [
+                        ("storage_format", self.storage_format),
+                        ("storage_path", self.storage_path),
+                        ("custom_storage_path", self.custom_storage_path),
+                    ],
+                )
+                conn.commit()
+        except sqlite3.Error:
+            pass
+
+    def _detect_existing_storage(self):
+        loc_fmt, loc_path, loc_custom = self._read_storage_locator()
+        if loc_fmt and loc_path:
+            if loc_fmt == "json" and os.path.isfile(loc_path):
+                return "json", loc_path, loc_custom
+            default_json = self._default_file_for_format("json", self.default_settings_dir)
+            if os.path.isfile(default_json):
+                return "json", default_json, loc_custom
+            return loc_fmt, loc_path, loc_custom
+
+        default_json = self._default_file_for_format("json", self.default_settings_dir)
+        default_db = self._default_file_for_format("db", self.default_settings_dir)
+        if os.path.isfile(default_json):
+            return "json", default_json, ""
+        if os.path.isfile(default_db):
+            return "db", default_db, ""
+        return None, None, ""
+
+    def _init_storage_with_consent(self):
+        found_fmt, found_path, found_custom = self._detect_existing_storage()
+        if found_fmt and found_path:
+            self.storage_format = found_fmt
+            self.storage_path = found_path
+            self.custom_storage_path = found_custom
+            self.storage_consent_granted = True
+            self.is_first_run = False
+            self._ensure_storage_initialized()
+            self._write_storage_locator()
+            return
+
+        self.is_first_run = True
+        self.storage_format = self.DEFAULT_STORAGE_FORMAT
+        self.custom_storage_path = self.DEFAULT_CUSTOM_STORAGE_PATH
+        self.storage_path = self._default_file_for_format(
+            self.storage_format, self.default_settings_dir
+        )
+
+        agreed = ModernDialog.ask_yes_no(
+            self.root,
+            "設定ファイルの作成確認",
+            "初回起動のため、設定やプリセットを保存するファイルを作成しますか？\n\n"
+            f"・既定の保存先: {self.default_settings_dir}\n"
+            "・保存形式: .db（設定画面から任意パス・.json へ変更可能）\n"
+            "※「作成しない」を選んでもアプリは利用できます（設定は終了時に破棄されます）。",
+            confirm_text="作成する",
+            cancel_text="作成しない",
+        )
+        self.storage_consent_granted = bool(agreed)
+        if self.storage_consent_granted:
+            self._ensure_storage_initialized()
+            self._set_settings_bulk(
+                {
+                    "auto_save_texts": "1",
+                    "auto_save_layout": "1",
+                }
+            )
+            self._write_storage_locator()
+
+    def _ensure_storage_initialized(self):
+        if not self.storage_consent_granted:
+            return
+        self.storage_format = self._normalize_storage_format(self.storage_format)
+        if is_temp_path(self.storage_path):
+            self.storage_path = self._default_file_for_format(
+                self.storage_format, self.default_settings_dir
+            )
+        parent = os.path.dirname(self.storage_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        if self.storage_format == "json":
+            if not os.path.isfile(self.storage_path):
+                self._write_json_store({"settings": {}, "history": {}, "presets": {}})
+        else:
+            try:
+                with sqlite3.connect(self.storage_path) as conn:
+                    conn.execute("PRAGMA journal_mode=WAL")
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+                    )
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS history ("
+                        "category TEXT NOT NULL, item TEXT NOT NULL, updated_at REAL NOT NULL, "
+                        "PRIMARY KEY (category, item))"
+                    )
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS presets ("
+                        "name TEXT PRIMARY KEY, before_text TEXT NOT NULL, after_text TEXT NOT NULL, "
+                        "preserve_dates TEXT NOT NULL DEFAULT '0', "
+                        "preserve_mtime TEXT NOT NULL DEFAULT '0', "
+                        "preserve_ctime TEXT NOT NULL DEFAULT '0', "
+                        "preserve_atime TEXT NOT NULL DEFAULT '0', "
+                        "updated_at REAL NOT NULL)"
+                    )
+                    existing_cols = {
+                        row[1] for row in conn.execute("PRAGMA table_info(presets)").fetchall()
+                    }
+                    if "preserve_dates" not in existing_cols:
+                        conn.execute(
+                            "ALTER TABLE presets ADD COLUMN preserve_dates TEXT NOT NULL DEFAULT '0'"
+                        )
+                    if "preserve_mtime" not in existing_cols:
+                        conn.execute(
+                            "ALTER TABLE presets ADD COLUMN preserve_mtime TEXT NOT NULL DEFAULT '0'"
+                        )
+                    if "preserve_ctime" not in existing_cols:
+                        conn.execute(
+                            "ALTER TABLE presets ADD COLUMN preserve_ctime TEXT NOT NULL DEFAULT '0'"
+                        )
+                    if "preserve_atime" not in existing_cols:
+                        conn.execute(
+                            "ALTER TABLE presets ADD COLUMN preserve_atime TEXT NOT NULL DEFAULT '0'"
+                        )
+                    conn.commit()
+            except sqlite3.Error as exc:
+                ModernDialog.show_error(
+                    self.root,
+                    "データベース初期化エラー",
+                    f"設定データベースの初期化に失敗しました:\n{self.storage_path}\n\n{exc}",
+                )
+
+    def _read_json_store(self) -> dict:
+        if not os.path.isfile(self.storage_path):
+            return {"settings": {}, "history": {}, "presets": {}}
+        try:
+            with open(self.storage_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return {
+                    "settings": data.get("settings", {}) if isinstance(data.get("settings"), dict) else {},
+                    "history": data.get("history", {}) if isinstance(data.get("history"), dict) else {},
+                    "presets": data.get("presets", {}) if isinstance(data.get("presets"), dict) else {},
+                }
+        except Exception:
+            pass
+        return {"settings": {}, "history": {}, "presets": {}}
+
+    def _write_json_store(self, payload: dict):
+        if not self.storage_consent_granted:
+            return
+        if is_temp_path(self.storage_path):
+            return
+        parent = os.path.dirname(self.storage_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(self.storage_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+
+    def _export_current_store_snapshot(self) -> dict:
+        settings_out: dict[str, str] = {}
+        history_out: dict[str, list[dict]] = {}
+        presets_out: dict[str, dict] = {}
+
+        if not self.storage_consent_granted:
+            settings_out = dict(self._mem_settings)
+            for cat, rows in self._mem_history.items():
+                history_out[cat] = [{"item": it, "updated_at": ts} for it, ts in rows]
+            for name, p_d in self._mem_presets.items():
+                presets_out[name] = dict(p_d)
+            return {"settings": settings_out, "history": history_out, "presets": presets_out}
+
+        if self.storage_format == "json":
+            return self._read_json_store()
+
+        try:
+            with sqlite3.connect(self.storage_path) as conn:
+                for k, v in conn.execute("SELECT key, value FROM settings"):
+                    settings_out[k] = v
+                for cat, it, ts in conn.execute("SELECT category, item, updated_at FROM history"):
+                    history_out.setdefault(cat, []).append({"item": it, "updated_at": ts})
+                for name, b_t, a_t, pd, pm, pc, pa, ts in conn.execute(
+                    "SELECT name, before_text, after_text, preserve_dates, preserve_mtime, preserve_ctime, preserve_atime, updated_at FROM presets"
+                ):
+                    presets_out[name] = {
+                        "before_text": b_t,
+                        "after_text": a_t,
+                        "preserve_dates": pd,
+                        "preserve_mtime": pm,
+                        "preserve_ctime": pc,
+                        "preserve_atime": pa,
+                        "updated_at": ts,
+                    }
+        except sqlite3.Error:
+            pass
+        return {"settings": settings_out, "history": history_out, "presets": presets_out}
+
+    def _import_store_snapshot(self, snapshot: dict):
+        if not self.storage_consent_granted:
+            self._mem_settings = dict(snapshot.get("settings", {}))
+            return
+
+        if self.storage_format == "json":
+            self._write_json_store(snapshot)
+            return
+
+        self._ensure_storage_initialized()
+        try:
+            with sqlite3.connect(self.storage_path) as conn:
+                for k, v in snapshot.get("settings", {}).items():
+                    conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (k, str(v)))
+                for cat, entries in snapshot.get("history", {}).items():
+                    for ent in entries:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO history (category, item, updated_at) VALUES (?, ?, ?)",
+                            (cat, str(ent.get("item", "")), float(ent.get("updated_at", 0.0))),
+                        )
+                for name, p_ent in snapshot.get("presets", {}).items():
+                    conn.execute(
+                        "INSERT OR REPLACE INTO presets "
+                        "(name, before_text, after_text, preserve_dates, preserve_mtime, preserve_ctime, preserve_atime, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            name,
+                            str(p_ent.get("before_text", "")),
+                            str(p_ent.get("after_text", "")),
+                            str(p_ent.get("preserve_dates", "0")),
+                            str(p_ent.get("preserve_mtime", "0")),
+                            str(p_ent.get("preserve_ctime", "0")),
+                            str(p_ent.get("preserve_atime", "0")),
+                            float(p_ent.get("updated_at", 0.0)),
+                        ),
+                    )
+                conn.commit()
+        except sqlite3.Error:
+            pass
+
+    def _apply_storage_change(self, new_fmt: str, new_custom_path: str) -> bool:
+        fmt_clean = self._normalize_storage_format(new_fmt)
+        raw_path = self._sanitize_storage_path(new_custom_path)
+        target_path = self._resolve_storage_file_path(fmt_clean, raw_path)
+
+        same_fmt = fmt_clean == self.storage_format
+        same_path = os.path.normcase(os.path.abspath(target_path)) == os.path.normcase(
+            os.path.abspath(self.storage_path)
+        )
+
+        if not self.storage_consent_granted:
+            agreed = ModernDialog.ask_yes_no(
+                self.root,
+                "設定ファイルの作成確認",
+                f"設定ファイルを以下の場所・形式で作成しますか？\n\n{target_path}",
+                confirm_text="作成する",
+                cancel_text="キャンセル",
+            )
+            if not agreed:
+                return False
+            snap = self._export_current_store_snapshot()
+            self.storage_consent_granted = True
+            self.storage_format = fmt_clean
+            self.custom_storage_path = raw_path
+            self.storage_path = target_path
+            self._ensure_storage_initialized()
+            self._import_store_snapshot(snap)
+            self._set_settings_bulk(
+                {
+                    "auto_save_texts": "1",
+                    "auto_save_layout": "1",
+                }
+            )
+            self._write_storage_locator()
+            return True
+
+        if same_fmt and same_path and raw_path == self.custom_storage_path:
+            self._ensure_storage_initialized()
+            self._write_storage_locator()
+            return True
+
+        msg_lines = []
+        if not same_fmt:
+            msg_lines.append(f"保存形式を .{self.storage_format} から .{fmt_clean} に変更します。")
+        if not same_path:
+            msg_lines.append(f"保存先を以下に変更します:\n{target_path}")
+        msg_lines.append("\n現在の設定・履歴・プリセットを引き継ぎますか？")
+
+        migrate = ModernDialog.ask_yes_no(
+            self.root,
+            "保存設定の変更確認",
+            "\n".join(msg_lines),
+            confirm_text="引き継いで変更",
+            cancel_text="変更しない",
+        )
+        if not migrate:
+            return False
+
+        old_storage_path = self.storage_path
+        snap = self._export_current_store_snapshot()
+        self.storage_format = fmt_clean
+        self.custom_storage_path = raw_path
+        self.storage_path = target_path
+        self._ensure_storage_initialized()
+        self._import_store_snapshot(snap)
+        self._write_storage_locator()
+        self._set_settings_bulk(
+            {
+                "storage_format": self.storage_format,
+                "custom_storage_path": self.custom_storage_path,
+            }
+        )
+
+        if old_storage_path and os.path.normcase(os.path.abspath(old_storage_path)) != os.path.normcase(
+            os.path.abspath(self.storage_path)
+        ):
+            try:
+                if os.path.isfile(old_storage_path):
+                    os.remove(old_storage_path)
+                for suffix in ("-wal", "-shm"):
+                    sidecar = old_storage_path + suffix
+                    if os.path.isfile(sidecar):
+                        os.remove(sidecar)
+            except OSError:
+                pass
+
+        return True
+
+    def _load_settings(self):
+        if self.storage_consent_granted:
+            saved_fmt = self._get_setting("storage_format", self.storage_format)
+            self.storage_format = self._normalize_storage_format(saved_fmt)
+            saved_custom = self._sanitize_storage_path(
+                self._get_setting("custom_storage_path", self.custom_storage_path)
+            )
+            self.custom_storage_path = saved_custom
+            resolved = self._resolve_storage_file_path(
+                self.storage_format, self.custom_storage_path
+            )
+            self.storage_path = (
+                resolved
+                if not is_temp_path(resolved)
+                else self._default_file_for_format(
+                    self.storage_format, self.default_settings_dir
+                )
+            )
+            self._ensure_storage_initialized()
+
+        self.exec_option_enabled = self._get_setting("exec_option_enabled", "0") == "1"
+        raw_exe = self._get_setting("exec_program_path", "")
+        self.exec_program_path = "" if is_temp_path(raw_exe) else raw_exe
+        self.exec_extra_args = self._get_setting("exec_extra_args", "")
+
+        self.backup_enabled = (
+            self._get_setting("backup_enabled", self.DEFAULT_BACKUP_ENABLED) == "1"
+        )
+        raw_bk_dir = self._get_setting("backup_dir_path", "")
+        self.backup_dir_path = "" if is_temp_path(raw_bk_dir) else raw_bk_dir
+        bk_gens_str = self._get_setting("backup_max_gens", self.DEFAULT_BACKUP_MAX_GENS)
+        self.backup_max_gens = (
+            int(bk_gens_str) if bk_gens_str.isdigit() else int(self.DEFAULT_BACKUP_MAX_GENS)
+        )
+
+        raw_syn_ext = self._get_setting(
+            "syntax_ext_file_path", self.DEFAULT_SYNTAX_EXT_PATH
+        )
+        self.syntax_ext_file_path = "" if is_temp_path(raw_syn_ext) else raw_syn_ext
+        merged_specs, _ = load_merged_syntax_specs(self.syntax_ext_file_path)
+        self.active_syntax_specs = merged_specs
+
+        self.syntax_highlight_enabled = (
+            self._get_setting("syntax_highlight_enabled", self.DEFAULT_SYNTAX_ENABLED) == "1"
+        )
+        saved_lang = self._get_setting("syntax_language", self.DEFAULT_SYNTAX_LANG)
+        self.syntax_language = (
+            saved_lang
+            if saved_lang in self.active_syntax_specs
+            else next(iter(self.active_syntax_specs.keys()), self.DEFAULT_SYNTAX_LANG)
+        )
+
+        self.special_glyph_enabled = (
+            self._get_setting("special_glyph_enabled", self.DEFAULT_SPECIAL_GLYPH_ENABLED) == "1"
+        )
+        fs_str = self._get_setting("editor_font_size", str(self.DEFAULT_EDITOR_FONT_SIZE))
+        if fs_str.isdigit() and 8 <= int(fs_str) <= 24:
+            self.editor_font_size = int(fs_str)
+        else:
+            self.editor_font_size = self.DEFAULT_EDITOR_FONT_SIZE
+
+        self.preview_before_replace = (
+            self._get_setting("preview_before_replace", self.DEFAULT_PREVIEW_BEFORE_REPLACE) == "1"
+        )
+        self.confirm_search = (
+            self._get_setting("confirm_search", self.DEFAULT_CONFIRM_SEARCH) == "1"
+        )
+        self.confirm_replace = (
+            self._get_setting("confirm_replace", self.DEFAULT_CONFIRM_REPLACE) == "1"
+        )
+        self.sync_text_scroll = (
+            self._get_setting("sync_text_scroll", self.DEFAULT_SYNC_TEXT_SCROLL) == "1"
+        )
+        z_mode = self._get_setting("zero_row_mode", self.DEFAULT_ZERO_ROW_MODE)
+        self.zero_row_mode = z_mode if z_mode in self.ZERO_ROW_OPTIONS else self.DEFAULT_ZERO_ROW_MODE
+
+        h_lim_str = self._get_setting("history_limit", self.DEFAULT_HISTORY_LIMIT)
+        self.history_limit = (
+            max(1, int(h_lim_str)) if h_lim_str.isdigit() else int(self.DEFAULT_HISTORY_LIMIT)
+        )
+
+        self.auto_sizer_var.set(
+            self._get_setting("auto_sizer_enabled", self.DEFAULT_AUTO_SIZER) == "1"
+        )
+        default_auto = "1" if self.storage_consent_granted else "0"
+        self.auto_save_texts_var.set(
+            self._get_setting("auto_save_texts", default_auto) == "1"
+        )
+        self.auto_save_layout_var.set(
+            self._get_setting("auto_save_layout", default_auto) == "1"
+        )
+
+        dates_on = self._get_setting("preserve_dates_enabled", self.DEFAULT_PRESERVE_DATES) == "1"
+        mtime_on = self._get_setting("preserve_mtime_enabled", self.DEFAULT_PRESERVE_MTIME) == "1"
+        ctime_on = self._get_setting("preserve_ctime_enabled", self.DEFAULT_PRESERVE_CTIME) == "1"
+        atime_on = self._get_setting("preserve_atime_enabled", self.DEFAULT_PRESERVE_ATIME) == "1"
+        if not dates_on:
+            self.preserve_dates_var.set(False)
+            self.preserve_mtime_var.set(False)
+            self.preserve_ctime_var.set(False)
+            self.preserve_atime_var.set(False)
+        else:
+            any_sub = bool(mtime_on or ctime_on or atime_on)
+            self.preserve_dates_var.set(any_sub)
+            self.preserve_mtime_var.set(mtime_on if any_sub else False)
+            self.preserve_ctime_var.set(ctime_on if any_sub else False)
+            self.preserve_atime_var.set(atime_on if any_sub else False)
+
+        saved_cols = self._get_setting("visible_columns", "")
+        if saved_cols:
+            valid_keys = {col[0] for col in self.ALL_COLUMNS}
+            parsed = [c for c in saved_cols.split(",") if c in valid_keys]
+            if parsed:
+                self.visible_columns = parsed
+        self.saved_col_widths = {
+            "#0": self.DEFAULT_COL_WIDTH_CHECK,
+            **{col[0]: col[2] for col in self.ALL_COLUMNS},
+        }
+        all_col_keys = ["#0"] + [col[0] for col in self.ALL_COLUMNS]
+        for cid in all_col_keys:
+            w_str = self._get_setting(f"col_width_{cid}", "")
+            if w_str.isdigit():
+                w_val = int(w_str)
+                if 24 <= w_val <= 2000:
+                    self.saved_col_widths[cid] = w_val
+
+    def _restore_ui_state(self):
+        if self.auto_save_texts_var.get():
+            saved_before = self._get_setting("before_text", "")
+            if saved_before:
+                self.before_text.insert("1.0", saved_before)
+            saved_after = self._get_setting("after_text", "")
+            if saved_after:
+                self.after_text.insert("1.0", saved_after)
+        self.before_text.edit_reset()
+        self.before_text.edit_modified(False)
+        self.after_text.edit_reset()
+        self.after_text.edit_modified(False)
+
+        should_zoom = (
+            True
+            if self.is_first_run
+            else (
+                self.auto_save_layout_var.get()
+                and self._get_setting("window_zoomed", "0") == "1"
+            )
+        )
+
+        if self.auto_save_layout_var.get():
+            saved_dir = self._get_setting("last_dir", "")
+            if saved_dir and not is_temp_path(saved_dir):
+                self.dir_var.set(saved_dir)
+
+            saved_sub = self._get_setting("sub_enabled", self.DEFAULT_SUB_ENABLED)
+            self.sub_var.set(saved_sub == "1")
+
+            saved_filter = self._get_setting("last_filter", self.DEFAULT_FILTER)
+            if saved_filter:
+                self.filter_var.set(saved_filter)
+
+            saved_exclude = self._get_setting("last_exclude", self.DEFAULT_EXCLUDE)
+            self.exclude_var.set(saved_exclude)
+
+            saved_enc = self._get_setting("last_encoding", self.DEFAULT_ENCODING)
+            if saved_enc in self.ENCODING_OPTIONS:
+                self.encoding_var.set(saved_enc)
+
+            saved_nl = self._get_setting("last_newline", self.DEFAULT_NEWLINE)
+            if saved_nl in self.NEWLINE_OPTIONS:
+                self.newline_var.set(saved_nl)
+
+            saved_geom = self._get_setting("window_geometry", self.DEFAULT_WINDOW_GEOMETRY)
+            if saved_geom and not should_zoom:
+                try:
+                    size_part, *pos_parts = saved_geom.split("+")
+                    w_str, h_str = size_part.split("x")
+                    win_w = max(860, int(w_str))
+                    win_h = max(640, int(h_str))
+                    if len(pos_parts) == 2:
+                        pos_x = int(pos_parts[0])
+                        pos_y = int(pos_parts[1])
+                        scr_w = self.root.winfo_screenwidth()
+                        scr_h = self.root.winfo_screenheight()
+                        if -50 <= pos_x <= scr_w - 150 and 0 <= pos_y <= scr_h - 150:
+                            self.root.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
+                        else:
+                            self.root.geometry(f"{win_w}x{win_h}")
+                    else:
+                        self.root.geometry(f"{win_w}x{win_h}")
+                except (ValueError, tk.TclError):
+                    pass
+
+        if should_zoom:
+            try:
+                self.root.state("zoomed")
+            except tk.TclError:
+                pass
+
+        self._apply_app_icon()
+        self.root.after(200, self._restore_sashes_and_columns)
+
+    def _restore_sashes_and_columns(self):
+        if not self.root.winfo_exists():
+            return
+        self.root.update_idletasks()
+        self._apply_saved_column_widths()
+        self._auto_fit_column_widths()
+        self._update_column_dividers()
+
+        if self.auto_save_layout_var.get():
+            v_sash = self._get_setting("right_paned_sash", self.DEFAULT_RIGHT_PANED_SASH)
+            paned_h = self.right_paned.winfo_height()
+            if v_sash.isdigit() and paned_h > 160:
+                y_pos = max(80, min(int(v_sash), paned_h - 80))
+                try:
+                    self.right_paned.sash_place(0, 0, y_pos)
+                except tk.TclError:
+                    pass
+
+        self._apply_auto_sizer("equal", force=True)
+        self.root.after_idle(self._apply_app_icon)
+
+    def _get_setting(self, key: str, default: str = "") -> str:
+        if not self.storage_consent_granted:
+            return self._mem_settings.get(key, default)
+        if self.storage_format == "json":
+            store = self._read_json_store()
+            return str(store["settings"].get(key, default))
+        try:
+            with sqlite3.connect(self.storage_path) as conn:
+                cur = conn.execute("SELECT value FROM settings WHERE key = ?", (key,))
+                row = cur.fetchone()
+                return row[0] if row else default
+        except sqlite3.Error:
+            return default
+
+    def _set_setting(self, key: str, value: str):
+        self._set_settings_bulk({key: value})
+
+    def _set_settings_bulk(self, items: dict[str, str]):
+        if not items:
+            return
+        for k, v in items.items():
+            self._mem_settings[k] = str(v)
+
+        if not self.storage_consent_granted:
+            return
+
+        if self.storage_format == "json":
+            store = self._read_json_store()
+            for k, v in items.items():
+                store["settings"][k] = str(v)
+            self._write_json_store(store)
+            return
+
+        self._ensure_storage_initialized()
+        try:
+            with sqlite3.connect(self.storage_path) as conn:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                    [(k, str(v)) for k, v in items.items()],
+                )
+                conn.commit()
+        except sqlite3.Error:
+            pass
+
+    def _add_history(self, category: str, item: str, limit: int | None = None, strip_ws: bool = True):
+        max_items = max(1, limit if limit is not None else self.history_limit)
+        val = item.strip() if strip_ws else item
+        if not val:
+            return
+        if category == "dir" and is_temp_path(val):
+            return
+        now_ts = datetime.datetime.now().timestamp()
+
+        rows = [(it, ts) for it, ts in self._mem_history.get(category, []) if it != val]
+        rows.append((val, now_ts))
+        rows.sort(key=lambda r: r[1], reverse=True)
+        self._mem_history[category] = rows[:max_items]
+
+        if not self.storage_consent_granted or not self.auto_save_layout_var.get():
+            return
+
+        if self.storage_format == "json":
+            store = self._read_json_store()
+            cat_rows = [
+                ent for ent in store["history"].get(category, []) if str(ent.get("item", "")) != val
+            ]
+            cat_rows.append({"item": val, "updated_at": now_ts})
+            cat_rows.sort(key=lambda r: float(r.get("updated_at", 0.0)), reverse=True)
+            store["history"][category] = cat_rows[:max_items]
+            self._write_json_store(store)
+            return
+
+        self._ensure_storage_initialized()
+        try:
+            with sqlite3.connect(self.storage_path) as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO history (category, item, updated_at) VALUES (?, ?, ?)",
+                    (category, val, now_ts),
+                )
+                conn.execute(
+                    """
+                    DELETE FROM history
+                    WHERE category = ? AND item NOT IN (
+                        SELECT item FROM history WHERE category = ?
+                        ORDER BY updated_at DESC LIMIT ?
+                    )
+                    """,
+                    (category, category, max_items),
+                )
+                conn.commit()
+        except sqlite3.Error:
+            pass
+
+    def _get_history(self, category: str, limit: int | None = None) -> list[str]:
+        max_items = max(1, limit if limit is not None else self.history_limit)
+        if not self.storage_consent_granted or not self.auto_save_layout_var.get():
+            rows = sorted(self._mem_history.get(category, []), key=lambda r: r[1], reverse=True)
+            items_out = [it for it, _ in rows[:max_items]]
+            if category == "dir":
+                items_out = [p for p in items_out if not is_temp_path(p)]
+            if items_out:
+                return items_out
+            if not self.storage_consent_granted:
+                return []
+
+        if self.storage_format == "json":
+            store = self._read_json_store()
+            rows = sorted(
+                store["history"].get(category, []),
+                key=lambda r: float(r.get("updated_at", 0.0)),
+                reverse=True,
+            )
+            items_out = [str(r.get("item", "")) for r in rows[:max_items]]
+            return [p for p in items_out if not is_temp_path(p)] if category == "dir" else items_out
+
+        try:
+            with sqlite3.connect(self.storage_path) as conn:
+                cur = conn.execute(
+                    "SELECT item FROM history WHERE category = ? ORDER BY updated_at DESC LIMIT ?",
+                    (category, max_items),
+                )
+                items_out = [row[0] for row in cur.fetchall()]
+                return [p for p in items_out if not is_temp_path(p)] if category == "dir" else items_out
+        except sqlite3.Error:
+            return []
+
+    def _save_preset_to_db(
+        self,
+        name: str,
+        before_str: str,
+        after_str: str,
+        preserve_dates: bool = False,
+        preserve_mtime: bool = False,
+        preserve_ctime: bool = False,
+        preserve_atime: bool = False,
+    ):
+        eff_m, eff_c, eff_a = self._get_effective_date_flags()
+        if not preserve_dates:
+            eff_m = eff_c = eff_a = False
+        else:
+            eff_m = bool(preserve_mtime)
+            eff_c = bool(preserve_ctime)
+            eff_a = bool(preserve_atime)
+            if not (eff_m or eff_c or eff_a):
+                preserve_dates = False
+
+        now_ts = datetime.datetime.now().timestamp()
+        pd_val = "1" if preserve_dates else "0"
+        pm_val = "1" if eff_m else "0"
+        pc_val = "1" if eff_c else "0"
+        pa_val = "1" if eff_a else "0"
+
+        self._mem_presets[name] = {
+            "before_text": before_str,
+            "after_text": after_str,
+            "preserve_dates": pd_val,
+            "preserve_mtime": pm_val,
+            "preserve_ctime": pc_val,
+            "preserve_atime": pa_val,
+            "updated_at": now_ts,
+        }
+
+        if not self.storage_consent_granted:
+            return
+
+        if self.storage_format == "json":
+            store = self._read_json_store()
+            store["presets"][name] = dict(self._mem_presets[name])
+            self._write_json_store(store)
+            return
+
+        self._ensure_storage_initialized()
+        with sqlite3.connect(self.storage_path) as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO presets
+                (name, before_text, after_text, preserve_dates, preserve_mtime, preserve_ctime, preserve_atime, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (name, before_str, after_str, pd_val, pm_val, pc_val, pa_val, now_ts),
+            )
+            conn.commit()
+
+    def _get_presets(self) -> list[dict]:
+        if not self.storage_consent_granted:
+            items = sorted(self._mem_presets.items(), key=lambda kv: kv[1]["updated_at"], reverse=True)
+            return [
+                {
+                    "name": k,
+                    "before_text": v.get("before_text", ""),
+                    "after_text": v.get("after_text", ""),
+                    "preserve_dates": v.get("preserve_dates", "0") == "1",
+                    "preserve_mtime": v.get("preserve_mtime", "0") == "1",
+                    "preserve_ctime": v.get("preserve_ctime", "0") == "1",
+                    "preserve_atime": v.get("preserve_atime", "0") == "1",
+                }
+                for k, v in items
+            ]
+
+        if self.storage_format == "json":
+            store = self._read_json_store()
+            items = sorted(
+                store["presets"].items(),
+                key=lambda kv: float(kv[1].get("updated_at", 0.0)),
+                reverse=True,
+            )
+            return [
+                {
+                    "name": k,
+                    "before_text": str(v.get("before_text", "")),
+                    "after_text": str(v.get("after_text", "")),
+                    "preserve_dates": str(v.get("preserve_dates", "0")) == "1",
+                    "preserve_mtime": str(v.get("preserve_mtime", "0")) == "1",
+                    "preserve_ctime": str(v.get("preserve_ctime", "0")) == "1",
+                    "preserve_atime": str(v.get("preserve_atime", "0")) == "1",
+                }
+                for k, v in items
+            ]
+
+        self._ensure_storage_initialized()
+        try:
+            with sqlite3.connect(self.storage_path) as conn:
+                cur = conn.execute(
+                    "SELECT name, before_text, after_text, preserve_dates, preserve_mtime, preserve_ctime, preserve_atime "
+                    "FROM presets ORDER BY updated_at DESC"
+                )
+                return [
+                    {
+                        "name": r[0],
+                        "before_text": r[1],
+                        "after_text": r[2],
+                        "preserve_dates": str(r[3]) == "1",
+                        "preserve_mtime": str(r[4]) == "1",
+                        "preserve_ctime": str(r[5]) == "1",
+                        "preserve_atime": str(r[6]) == "1",
+                    }
+                    for r in cur.fetchall()
+                ]
+        except sqlite3.Error:
+            return []
+
+    def _delete_preset_from_db(self, name: str):
+        self._mem_presets.pop(name, None)
+        if not self.storage_consent_granted:
+            return
+
+        if self.storage_format == "json":
+            store = self._read_json_store()
+            store["presets"].pop(name, None)
+            self._write_json_store(store)
+            return
+
+        try:
+            with sqlite3.connect(self.storage_path) as conn:
+                conn.execute("DELETE FROM presets WHERE name = ?", (name,))
+                conn.commit()
+        except sqlite3.Error:
+            pass
+
+    def _apply_saved_column_widths(self):
+        for cid, w_val in self.saved_col_widths.items():
+            try:
+                self.tree.column(cid, width=w_val)
+            except tk.TclError:
+                pass
+
+    def _auto_fit_column_widths(self):
+        if not hasattr(self, "tree"):
+            return
+        self.tree.update_idletasks()
+        avail_w = self.tree.winfo_width()
+        if avail_w < 120:
+            avail_w = max(520, self.root.winfo_width() - 320)
+
+        check_w = self.DEFAULT_COL_WIDTH_CHECK
+        try:
+            self.tree.column("#0", width=check_w)
+            self.saved_col_widths["#0"] = check_w
+        except tk.TclError:
+            pass
+
+        disp_cols = [c for c in self.visible_columns if c]
+        if not disp_cols:
+            return
+
+        usable_w = max(240, avail_w - check_w)
+        weight_map = {
+            "status": 0.85,
+            "filename": 1.65,
+            "path": 2.9,
+            "count": 0.8,
+            "encoding": 1.15,
+            "newline": 0.95,
+        }
+        min_map = {
+            "status": 64,
+            "filename": 120,
+            "path": 160,
+            "count": 62,
+            "encoding": 88,
+            "newline": 76,
+        }
+
+        weights = [weight_map.get(c, 1.0) for c in disp_cols]
+        w_sum = sum(weights) or float(len(disp_cols))
+
+        raw_widths = [
+            max(min_map.get(c, 68), int(round(usable_w * (wt / w_sum))))
+            for c, wt in zip(disp_cols, weights)
+        ]
+        diff = usable_w - sum(raw_widths)
+        if disp_cols:
+            target_idx = disp_cols.index("path") if "path" in disp_cols else len(disp_cols) - 1
+            raw_widths[target_idx] = max(
+                min_map.get(disp_cols[target_idx], 68), raw_widths[target_idx] + diff
+            )
+
+        for cid, w_val in zip(disp_cols, raw_widths):
+            try:
+                self.tree.column(cid, width=w_val)
+                self.saved_col_widths[cid] = w_val
+            except tk.TclError:
+                pass
+
+    def _capture_current_column_widths(self) -> dict[str, str]:
+        result: dict[str, str] = {}
+        all_col_keys = ["#0"] + [col[0] for col in self.ALL_COLUMNS]
+        for cid in all_col_keys:
+            try:
+                w = int(self.tree.column(cid, "width"))
+                if 24 <= w <= 2000:
+                    self.saved_col_widths[cid] = w
+                    result[f"col_width_{cid}"] = str(w)
+            except tk.TclError:
+                pass
+        return result
+
+    def _schedule_save_texts(self):
+        if self._is_loading_ui or not self.auto_save_texts_var.get():
+            return
+        if self._text_save_after_id is not None:
+            self.root.after_cancel(self._text_save_after_id)
+        self._text_save_after_id = self.root.after(450, self._save_texts_now)
+
+    def _save_texts_now(self):
+        self._text_save_after_id = None
+        if not self.auto_save_texts_var.get():
+            return
+        before_val = self.before_text.get("1.0", "end-1c")
+        after_val = self.after_text.get("1.0", "end-1c")
+        self._set_settings_bulk(
+            {
+                "before_text": before_val,
+                "after_text": after_val,
+            }
+        )
+
+    def _schedule_save_layout(self):
+        if self._is_loading_ui:
+            return
+        if self._layout_save_after_id is not None:
+            self.root.after_cancel(self._layout_save_after_id)
+        self._layout_save_after_id = self.root.after(500, self._save_all_ui_state_now)
+
+    def _save_all_ui_state_now(self):
+        self._layout_save_after_id = None
+        safe_custom_path = self._sanitize_storage_path(self.custom_storage_path)
+        safe_backup_dir = "" if is_temp_path(self.backup_dir_path) else self.backup_dir_path
+        safe_syn_ext = "" if is_temp_path(self.syntax_ext_file_path) else self.syntax_ext_file_path
+        safe_last_dir = "" if is_temp_path(self.dir_var.get()) else self.dir_var.get().strip()
+
+        eff_m, eff_c, eff_a = self._get_effective_date_flags()
+        dates_enabled = bool(self.preserve_dates_var.get() and (eff_m or eff_c or eff_a))
+
+        data: dict[str, str] = {
+            "storage_format": self.storage_format,
+            "custom_storage_path": safe_custom_path,
+            "auto_save_texts": "1" if self.auto_save_texts_var.get() else "0",
+            "auto_save_layout": "1" if self.auto_save_layout_var.get() else "0",
+            "preserve_dates_enabled": "1" if dates_enabled else "0",
+            "preserve_mtime_enabled": "1" if eff_m else "0",
+            "preserve_ctime_enabled": "1" if eff_c else "0",
+            "preserve_atime_enabled": "1" if eff_a else "0",
+            "preview_before_replace": "1" if self.preview_before_replace else "0",
+            "confirm_search": "1" if self.confirm_search else "0",
+            "confirm_replace": "1" if self.confirm_replace else "0",
+            "sync_text_scroll": "1" if self.sync_text_scroll else "0",
+            "zero_row_mode": self.zero_row_mode,
+            "history_limit": str(self.history_limit),
+            "backup_enabled": "1" if self.backup_enabled else "0",
+            "backup_dir_path": safe_backup_dir,
+            "backup_max_gens": str(self.backup_max_gens),
+            "syntax_highlight_enabled": "1" if self.syntax_highlight_enabled else "0",
+            "syntax_language": self.syntax_language,
+            "syntax_ext_file_path": safe_syn_ext,
+            "special_glyph_enabled": "1" if self.special_glyph_enabled else "0",
+            "editor_font_size": str(self.editor_font_size),
+        }
+
+        if self.auto_save_texts_var.get():
+            data["before_text"] = self.before_text.get("1.0", "end-1c")
+            data["after_text"] = self.after_text.get("1.0", "end-1c")
+
+        if self.auto_save_layout_var.get():
+            data.update(
+                {
+                    "last_dir": safe_last_dir,
+                    "sub_enabled": "1" if self.sub_var.get() else "0",
+                    "last_filter": self.filter_var.get().strip(),
+                    "last_exclude": self.exclude_var.get().strip(),
+                    "last_encoding": self.encoding_var.get(),
+                    "last_newline": self.newline_var.get(),
+                    "visible_columns": ",".join(self.visible_columns),
+                    "auto_sizer_enabled": "1" if self.auto_sizer_var.get() else "0",
+                }
+            )
+            data.update(self._capture_current_column_widths())
+
+            try:
+                _, v_y = self.right_paned.sash_coord(0)
+                if v_y > 40:
+                    data["right_paned_sash"] = str(v_y)
+            except tk.TclError:
+                pass
+
+            try:
+                is_zoomed = self.root.state() == "zoomed"
+                data["window_zoomed"] = "1" if is_zoomed else "0"
+                if not is_zoomed:
+                    data["window_geometry"] = self.root.geometry()
+            except tk.TclError:
+                pass
+
+        self._set_settings_bulk(data)
+        if self.storage_consent_granted:
+            self._write_storage_locator()
+
+    def _load_history_to_combos(self):
+        dir_hist = self._get_history("dir")
+        self.dir_field.set_values(dir_hist)
+
+        filter_hist = self._get_history("filter")
+        merged_filters = list(dict.fromkeys(filter_hist + self.WEB_FILTER_PRESETS))
+        self.filter_field.set_values(merged_filters)
+
+        exclude_hist = self._get_history("exclude")
+        merged_excludes = list(dict.fromkeys(exclude_hist + self.EXCLUDE_PRESETS))
+        self.exclude_field.set_values(merged_excludes)
+
+    def _get_effective_date_flags(self) -> tuple[bool, bool, bool]:
+        if not self.preserve_dates_var.get():
+            return False, False, False
+        return (
+            bool(self.preserve_mtime_var.get()),
+            bool(self.preserve_ctime_var.get()),
+            bool(self.preserve_atime_var.get()),
+        )
+
+    def _get_date_mode_summary(self) -> str:
+        if not self.preserve_dates_var.get():
+            return "日付保持: オフ"
+        eff_m, eff_c, eff_a = self._get_effective_date_flags()
+        parts: list[str] = []
+        if eff_m:
+            parts.append("更新日時")
+        if eff_c:
+            parts.append("作成日時")
+        if eff_a:
+            parts.append("アクセス日時")
+        if not parts:
+            return "日付保持: 対象なし"
+        return "日付保持: " + " ＋ ".join(parts)
+
+    def _ask_date_preservation_scope(self) -> tuple[bool, bool, bool] | None:
+        dlg = tk.Toplevel(self.root)
+        dlg.title("日付保持の範囲選択")
+        dlg.geometry("395x265")
+        dlg.resizable(False, False)
+        dlg.configure(bg=self.BG_CARD)
+        dlg.transient(self.root)
+        dlg.grab_set()
+        apply_titlebar_color(dlg, self.BG_CARD)
+
+        mtime_v = tk.BooleanVar(value=True)
+        ctime_v = tk.BooleanVar(value=True)
+        atime_v = tk.BooleanVar(value=False)
+        confirmed = {"ok": False}
+
+        frame = tk.Frame(dlg, bg=self.BG_CARD, padx=20, pady=16)
+        frame.pack(fill=tk.BOTH, expand=True)
+
+        tk.Label(
+            frame,
+            text="どこまでのファイル日付を保持しますか？",
+            bg=self.BG_CARD,
+            fg=self.TEXT_MAIN,
+            font=("Meiryo UI", 9, "bold"),
+        ).pack(anchor="w", pady=(0, 4))
+
+        tk.Label(
+            frame,
+            text="ファイルの操作履歴(作成・更新・アクセス日時)を保持したい際に使う設定です。",
+            bg=self.BG_CARD,
+            fg=self.TEXT_SUB,
+            font=("Meiryo UI", 8),
+        ).pack(anchor="w", pady=(0, 10))
+
+        ModernCheckbutton(
+            frame,
+            text="更新日時を保持する",
+            variable=mtime_v,
+            bg_outer=self.BG_CARD,
+            font=("Meiryo UI", 9),
+        ).pack(fill=tk.X, pady=(0, 4))
+
+        ModernCheckbutton(
+            frame,
+            text="作成日時を保持する",
+            variable=ctime_v,
+            bg_outer=self.BG_CARD,
+            font=("Meiryo UI", 9),
+        ).pack(fill=tk.X, pady=(0, 4))
+
+        ModernCheckbutton(
+            frame,
+            text="アクセス日時を保持する",
+            variable=atime_v,
+            bg_outer=self.BG_CARD,
+            font=("Meiryo UI", 9),
+        ).pack(fill=tk.X, pady=(0, 12))
+
+        def on_ok():
+            if not mtime_v.get() and not ctime_v.get() and not atime_v.get():
+                ModernDialog.show_warning(
+                    dlg, "確認", "少なくとも1つの日付項目を選択してください。"
+                )
+                return
+            confirmed["ok"] = True
+            dlg.destroy()
+
+        def on_cancel():
+            confirmed["ok"] = False
+            dlg.destroy()
+
+        btn_row = tk.Frame(frame, bg=self.BG_CARD)
+        btn_row.pack(fill=tk.X, side=tk.BOTTOM)
+
+        RoundedButton(
+            btn_row,
+            text="キャンセル",
+            command=on_cancel,
+            bg_outer=self.BG_CARD,
+            variant="secondary",
+            width=86,
+            height=28,
+            radius=7,
+        ).pack(side=tk.RIGHT, padx=(6, 0))
+
+        RoundedButton(
+            btn_row,
+            text="OK",
+            command=on_ok,
+            bg_outer=self.BG_CARD,
+            variant="primary",
+            width=82,
+            height=28,
+            radius=7,
+            font=("Meiryo UI", 9, "bold"),
+        ).pack(side=tk.RIGHT)
+
+        dlg.bind("<Return>", lambda _e: on_ok())
+        dlg.bind("<Escape>", lambda _e: on_cancel())
+        dlg.protocol("WM_DELETE_WINDOW", on_cancel)
+
+        dlg.update_idletasks()
+        px = self.root.winfo_rootx() + (self.root.winfo_width() - dlg.winfo_width()) // 2
+        py = self.root.winfo_rooty() + (self.root.winfo_height() - dlg.winfo_height()) // 2
+        dlg.geometry(f"+{max(20, px)}+{max(20, py)}")
+        self.root.wait_window(dlg)
+
+        if not confirmed["ok"]:
+            return None
+        return bool(mtime_v.get()), bool(ctime_v.get()), bool(atime_v.get())
+
+    def _on_toggle_preserve_dates_sidebar(self):
+        if self._is_loading_ui:
+            return
+        if not self.preserve_dates_var.get():
+            self.preserve_mtime_var.set(False)
+            self.preserve_ctime_var.set(False)
+            self.preserve_atime_var.set(False)
+            self._schedule_save_layout()
+            self.status_msg_var.set(self._get_date_mode_summary())
+            return
+
+        chosen = self._ask_date_preservation_scope()
+        self._is_loading_ui = True
+        try:
+            if chosen is None:
+                self.preserve_dates_var.set(False)
+                self.preserve_mtime_var.set(False)
+                self.preserve_ctime_var.set(False)
+                self.preserve_atime_var.set(False)
+            else:
+                eff_m, eff_c, eff_a = chosen
+                any_on = bool(eff_m or eff_c or eff_a)
+                self.preserve_dates_var.set(any_on)
+                self.preserve_mtime_var.set(eff_m if any_on else False)
+                self.preserve_ctime_var.set(eff_c if any_on else False)
+                self.preserve_atime_var.set(eff_a if any_on else False)
+        finally:
+            self._is_loading_ui = False
+
+        self._schedule_save_layout()
+        self.status_msg_var.set(self._get_date_mode_summary())
+
+    def _sync_yview_from(self, source_txt: tk.Text, target_txt: tk.Text, target_sb: ModernScrollbar, first, last):
+        target_sb.set(first, last)
+        if not self.sync_text_scroll or self._is_syncing_scroll:
+            return
+        self._is_syncing_scroll = True
+        try:
+            target_txt.yview_moveto(first)
+        except tk.TclError:
+            pass
+        finally:
+            self._is_syncing_scroll = False
+
+    def _sync_xview_from(self, source_txt: tk.Text, target_txt: tk.Text, target_sb: ModernScrollbar, first, last):
+        target_sb.set(first, last)
+        if not self.sync_text_scroll or self._is_syncing_scroll:
+            return
+        self._is_syncing_scroll = True
+        try:
+            target_txt.xview_moveto(first)
+        except tk.TclError:
+            pass
+        finally:
+            self._is_syncing_scroll = False
+
+    def _apply_editor_font_size(self):
+        for w in (getattr(self, "before_text", None), getattr(self, "after_text", None)):
+            if isinstance(w, tk.Text):
+                w.configure(font=("Meiryo UI", self.editor_font_size))
+        self._apply_text_decorations_all()
+
+    def _configure_text_graphical_tags(self, widget: tk.Text):
+        emoji_sz = max(9, self.editor_font_size + 1)
+        ext_sz = max(8, self.editor_font_size)
+        widget.tag_configure(
+            "gfx_emoji",
+            background="#fef3c7",
+            foreground="#b45309",
+            font=("Segoe UI Emoji", emoji_sz, "bold"),
+        )
+        widget.tag_configure(
+            "gfx_ext_glyph",
+            background="#fce7f3",
+            foreground="#be185d",
+            font=("Meiryo UI", ext_sz, "bold"),
+            underline=True,
+        )
+
+    def _apply_graphical_glyphs_to_text(self, widget: tk.Text):
+        self._configure_text_graphical_tags(widget)
+        for tag in ("gfx_emoji", "gfx_ext_glyph"):
+            widget.tag_remove(tag, "1.0", tk.END)
+
+        if not self.special_glyph_enabled:
+            return
+
+        content = widget.get("1.0", "end-1c")
+        if not content:
+            return
+
+        for line_idx, line_text in enumerate(content.split("\n"), start=1):
+            for col_idx, ch in enumerate(line_text):
+                kind = is_graphical_special_char(ch)
+                if kind:
+                    tag_name = "gfx_emoji" if kind == "emoji" else "gfx_ext_glyph"
+                    widget.tag_add(tag_name, f"{line_idx}.{col_idx}", f"{line_idx}.{col_idx + 1}")
+                    widget.tag_raise(tag_name)
+
+    def _apply_syntax_highlight_to_text(self, widget: tk.Text, lang_override: str | None = None):
+        lang = lang_override or self.syntax_language
+        spec = self.active_syntax_specs.get(lang)
+        rules = spec.get("rules", []) if (self.syntax_highlight_enabled and spec) else []
+
+        known_tags: list[str] = []
+        for s_obj in self.active_syntax_specs.values():
+            for r in s_obj.get("rules", []):
+                tname = f"syn_{r['name']}"
+                if tname not in known_tags:
+                    known_tags.append(tname)
+
+        for tname in known_tags:
+            widget.tag_remove(tname, "1.0", tk.END)
+
+        content = widget.get("1.0", "end-1c")
+        if not content or not rules:
+            return
+
+        for rule in rules:
+            tname = f"syn_{rule['name']}"
+            kw: dict = {}
+            if "fg" in rule:
+                kw["foreground"] = rule["fg"]
+            if "bg" in rule:
+                kw["background"] = rule["bg"]
+            if rule.get("bold"):
+                kw["font"] = ("Consolas", self.editor_font_size, "bold")
+            widget.tag_configure(tname, **kw)
+
+            grp = int(rule.get("group", 0))
+            try:
+                pattern = re.compile(rule["pattern"])
+            except re.error:
+                continue
+
+            for m in pattern.finditer(content):
+                start_off = m.start(grp)
+                end_off = m.end(grp)
+                if start_off < 0 or end_off <= start_off:
+                    continue
+                s_idx = f"1.0+{start_off}c"
+                e_idx = f"1.0+{end_off}c"
+                widget.tag_add(tname, s_idx, e_idx)
+
+        for tname in known_tags:
+            widget.tag_raise(tname)
+        if self.special_glyph_enabled:
+            for gfx_tag in ("gfx_emoji", "gfx_ext_glyph"):
+                widget.tag_raise(gfx_tag)
+
+    def _schedule_text_decorations(self, key: str, widget: tk.Text):
+        if key in self._highlight_after_ids:
+            try:
+                self.root.after_cancel(self._highlight_after_ids[key])
+            except tk.TclError:
+                pass
+        self._highlight_after_ids[key] = self.root.after(
+            80, lambda: self._apply_text_decorations(key, widget)
+        )
+
+    def _apply_text_decorations(self, key: str, widget: tk.Text):
+        self._highlight_after_ids.pop(key, None)
+        try:
+            if not widget.winfo_exists():
+                return
+            self._apply_syntax_highlight_to_text(widget)
+            self._apply_graphical_glyphs_to_text(widget)
+        except tk.TclError:
+            pass
+
+    def _apply_text_decorations_all(self):
+        if hasattr(self, "before_text"):
+            self._apply_text_decorations("before", self.before_text)
+        if hasattr(self, "after_text"):
+            self._apply_text_decorations("after", self.after_text)
+
+    def _setup_styles(self):
+        style = ttk.Style()
+        if "clam" in style.theme_names():
+            style.theme_use("clam")
+
+        style.configure(
+            "Modern.Horizontal.TProgressbar",
+            troughcolor="#e2e8f0",
+            background=self.ACCENT_BLUE,
+            bordercolor="#e2e8f0",
+            lightcolor=self.ACCENT_BLUE,
+            darkcolor=self.ACCENT_BLUE,
+            thickness=6,
+        )
+
+        style.configure(
+            "Modern.Treeview",
+            background=self.BG_CARD,
+            fieldbackground=self.BG_CARD,
+            foreground=self.TEXT_MAIN,
+            rowheight=30,
+            font=("Meiryo UI", 9),
+            borderwidth=0,
+        )
+        style.map(
+            "Modern.Treeview",
+            background=[("selected", "#eff6ff")],
+            foreground=[("selected", self.TEXT_MAIN)],
+        )
+
+        style.configure(
+            "Modern.Treeview.Heading",
+            background="#f8fafc",
+            foreground="#334155",
+            font=("Meiryo UI", 9, "bold"),
+            bordercolor=self.DIVIDER_COLOR,
+            lightcolor="#f8fafc",
+            darkcolor=self.DIVIDER_COLOR,
+            relief="flat",
+            padding=(8, 6),
+        )
+        style.map(
+            "Modern.Treeview.Heading",
+            background=[("active", "#f1f5f9")],
+        )
+
+    def _create_checkbox_images(self):
+        size = 18
+        r = 5
+        self.img_checked = tk.PhotoImage(width=size, height=size)
+        self.img_unchecked = tk.PhotoImage(width=size, height=size)
+
+        c_un = AntiAliasedCornerCache.get_corners(
+            "#ffffff", "#ffffff", "#94a3b8", r, border_width=1.0
+        )
+        self.img_unchecked.put("#ffffff", to=(0, 0, size, size))
+        self.img_unchecked.put("#94a3b8", to=(r, 1, size - r, 2))
+        self.img_unchecked.put("#94a3b8", to=(r, size - 2, size - r, size - 1))
+        self.img_unchecked.put("#94a3b8", to=(1, r, 2, size - r))
+        self.img_unchecked.put("#94a3b8", to=(size - 2, r, size - 1, size - r))
+        self.img_unchecked.tk.call(self.img_unchecked, "copy", c_un["nw"], "-to", 1, 1)
+        self.img_unchecked.tk.call(self.img_unchecked, "copy", c_un["ne"], "-to", size - 1 - r, 1)
+        self.img_unchecked.tk.call(self.img_unchecked, "copy", c_un["sw"], "-to", 1, size - 1 - r)
+        self.img_unchecked.tk.call(
+            self.img_unchecked, "copy", c_un["se"], "-to", size - 1 - r, size - 1 - r
+        )
+
+        f_col = self.ACCENT_BLUE
+        c_ch = AntiAliasedCornerCache.get_corners("#ffffff", f_col, f_col, r, border_width=0.0)
+        self.img_checked.put("#ffffff", to=(0, 0, size, size))
+        self.img_checked.put(f_col, to=(r, 1, size - r, size - 1))
+        self.img_checked.put(f_col, to=(1, r, size - 1, size - r))
+        self.img_checked.tk.call(self.img_checked, "copy", c_ch["nw"], "-to", 1, 1)
+        self.img_checked.tk.call(self.img_checked, "copy", c_ch["ne"], "-to", size - 1 - r, 1)
+        self.img_checked.tk.call(self.img_checked, "copy", c_ch["sw"], "-to", 1, size - 1 - r)
+        self.img_checked.tk.call(
+            self.img_checked, "copy", c_ch["se"], "-to", size - 1 - r, size - 1 - r
+        )
+
+        check_color = "#ffffff"
+        check_pixels = [
+            (4, 9), (4, 10),
+            (5, 10), (5, 11),
+            (6, 11), (6, 12),
+            (7, 10), (7, 11), (7, 12),
+            (8, 9), (8, 10),
+            (9, 8), (9, 9),
+            (10, 7), (10, 8),
+            (11, 6), (11, 7),
+            (12, 5), (12, 6),
+            (13, 4), (13, 5),
+        ]
+        for x, y in check_pixels:
+            self.img_checked.put(check_color, to=(x, y, x + 1, y + 1))
+
+    def _capture_focused_editable(self):
+        w = self.root.focus_get()
+        if isinstance(w, (tk.Text, tk.Entry)):
+            self._last_editable_widget = w
+
+    def _build_menubar(self):
+        menus = [
+            (
+                "ファイル(F)",
+                "f",
+                [
+                    {"label": "新規作業(N)", "accelerator": "Ctrl+N", "command": self.new_process},
+                    {"label": "作業ログを書き出す(S)...", "accelerator": "Ctrl+S", "command": self.save_log},
+                    {"type": "separator"},
+                    {"label": "終了(X)", "accelerator": "Alt+F4", "command": self.on_exit},
+                ],
+            ),
+            (
+                "編集(E)",
+                "e",
+                [
+                    {"label": "元に戻す(U)", "accelerator": "Ctrl+Z", "command": self.edit_undo},
+                    {"label": "やり直し(R)", "accelerator": "Ctrl+Y", "command": self.edit_redo},
+                    {"type": "separator"},
+                    {"label": "切り取り(T)", "accelerator": "Ctrl+X", "command": self.edit_cut},
+                    {"label": "コピー(C)", "accelerator": "Ctrl+C", "command": self.edit_copy},
+                    {"label": "貼り付け(P)", "accelerator": "Ctrl+V", "command": self.edit_paste},
+                    {"type": "separator"},
+                    {"label": "検索・置換テキストを入れ替え", "command": self.swap_search_replace_texts},
+                    {"label": "すべて選択(A)", "accelerator": "Ctrl+A", "command": self.edit_select_all},
+                ],
+            ),
+            (
+                "表示(V)",
+                "v",
+                [
+                    {"label": "一覧の表示項目を設定(C)...", "command": self.open_column_settings_dialog},
+                    {"label": "列幅を初期値に戻す(W)", "command": self.reset_column_widths},
+                    {"type": "separator"},
+                    {
+                        "type": "checkbutton",
+                        "label": "入力中のテキスト枠を自動で広げる(S)",
+                        "variable": self.auto_sizer_var,
+                        "command": self._on_toggle_auto_sizer,
+                    },
+                ],
+            ),
+            (
+                "リスト操作(L)",
+                "l",
+                [
+                    {"label": "すべてチェックを入れる", "command": self.ctx_check_all},
+                    {"label": "チェック済みの行をリストから除外", "command": self.ctx_delete_checked},
+                    {"label": "チェック状態をすべて反転", "command": self.ctx_invert_checked},
+                    {"type": "separator"},
+                    {"label": "すべての行を選択", "command": self.ctx_select_all},
+                    {"label": "選択中の行をリストから除外", "command": self.ctx_delete_selected},
+                    {"label": "行の選択状態を反転", "command": self.ctx_invert_selection},
+                    {"type": "separator"},
+                    {"label": "選択中の行にチェックを入れる", "command": self.ctx_check_selected},
+                    {"label": "選択中の行のチェックを外す", "command": self.ctx_uncheck_selected},
+                    {"label": "選択中の行のチェックを反転", "command": self.ctx_invert_selected_check},
+                ],
+            ),
+            (
+                "ツール(T)",
+                "t",
+                [
+                    {"label": "対象ファイルを検索(F)", "accelerator": "F5", "command": self.start_search},
+                    {
+                        "label": "置換前プレビュー(P)",
+                        "command": lambda: self.open_replace_preview_dialog(proceed_to_replace=False),
+                    },
+                    {"label": "一括置換を実行(R)", "accelerator": "Ctrl+R", "command": self.start_replace},
+                    {"label": "処理を中断(E)", "accelerator": "Esc", "command": self.request_stop},
+                    {"type": "separator"},
+                    {"label": "置換プリセット管理...", "command": self.open_preset_dialog},
+                    {"label": "バックアップから復元...", "command": self.open_backup_restore_dialog},
+                    {"label": "バックアップフォルダを開く", "command": self.open_backup_folder},
+                    {"type": "separator"},
+                    {"label": "設定(O)...", "command": self.open_exec_option_dialog},
+                ],
+            ),
+            (
+                "ヘルプ(H)",
+                "",
+                [
+                    {"label": "操作ガイド(H)", "accelerator": "F1", "command": self.show_help_dialog},
+                    {"type": "separator"},
+                    {"label": "このアプリについて(A)", "command": self.show_about_dialog},
+                ],
+            ),
+        ]
+
+        self.custom_menubar = ModernMenuBar(
+            self.root,
+            menus=menus,
+            on_before_open=self._capture_focused_editable,
+            bg_bar=self.BG_CARD,
+            border_bottom=self.BORDER_SOFT,
+            popup_bg_outer=self.BG_APP,
+        )
+
+    def _build_ui(self):
+        status_frame = tk.Frame(self.root, bg=self.BG_APP, height=24)
+        status_frame.pack(side=tk.BOTTOM, fill=tk.X, padx=12, pady=(0, 6))
+
+        self.status_count_var = tk.StringVar(value="抽出ファイル数: 0")
+        lbl_count = tk.Label(
+            status_frame,
+            textvariable=self.status_count_var,
+            anchor="w",
+            font=("Meiryo UI", 9, "bold"),
+            fg=self.ACCENT_BLUE,
+            bg=self.BG_APP,
+            padx=4,
+        )
+        lbl_count.pack(side=tk.LEFT)
+
+        self.status_msg_var = tk.StringVar(value="")
+        lbl_msg = tk.Label(
+            status_frame,
+            textvariable=self.status_msg_var,
+            anchor="w",
+            font=("Meiryo UI", 9),
+            fg=self.TEXT_SUB,
+            bg=self.BG_APP,
+        )
+        lbl_msg.pack(side=tk.LEFT, padx=(10, 0), fill=tk.X, expand=True)
+
+        main_frame = tk.Frame(self.root, bg=self.BG_APP)
+        main_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=12, pady=(8, 4))
+
+        self._build_left_sidebar(main_frame)
+        self._build_right_panes(main_frame)
+
+    def _add_step_header(self, parent: tk.Widget, step_num: str, title: str, top_pad: int = 8):
+        row = tk.Frame(parent, bg=self.BG_CARD)
+        row.pack(fill=tk.X, padx=12, pady=(top_pad, 5))
+
+        badge = tk.Canvas(
+            row, width=20, height=20, bg=self.BG_CARD, highlightthickness=0, bd=0
+        )
+        badge.pack(side=tk.LEFT, padx=(0, 7))
+        draw_smooth_rounded_box(
+            badge,
+            width=20,
+            height=20,
+            radius=6,
+            bg_outer=self.BG_CARD,
+            bg_inner=self.BG_BADGE,
+            border_color=self.BG_BADGE,
+            border_width=0,
+        )
+        badge.create_text(
+            10, 10, text=step_num, fill=self.ACCENT_BLUE, font=("Meiryo UI", 8, "bold")
+        )
+
+        tk.Label(
+            row,
+            text=title,
+            anchor="w",
+            bg=self.BG_CARD,
+            fg=self.TEXT_MAIN,
+            font=("Meiryo UI", 9, "bold"),
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+    def _add_card_divider(self, parent: tk.Widget):
+        tk.Frame(parent, height=1, bg=self.BORDER_SOFT).pack(fill=tk.X, padx=12, pady=(5, 4))
+
+    def _build_left_sidebar(self, parent: tk.Widget):
+        sidebar_card = RoundedCard(
+            parent,
+            bg_outer=self.BG_APP,
+            bg_card=self.BG_CARD,
+            border_color=self.BORDER_SOFT,
+            radius=12,
+            width=265,
+        )
+        sidebar_card.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 10))
+        sidebar_card.pack_propagate(False)
+        left_body = sidebar_card.inner
+
+        font_norm = ("Meiryo UI", 9)
+
+        self._add_step_header(left_body, "1", "検索対象と条件", top_pad=8)
+
+        dir_label_frame = tk.Frame(left_body, bg=self.BG_CARD)
+        dir_label_frame.pack(fill=tk.X, padx=14, pady=(1, 1))
+        tk.Label(
+            dir_label_frame, text="対象フォルダ", bg=self.BG_CARD, fg=self.TEXT_SUB, font=("Meiryo UI", 8)
+        ).pack(side=tk.LEFT)
+        lbl_ref = tk.Label(
+            dir_label_frame,
+            text="参照...",
+            fg=self.ACCENT_BLUE,
+            bg=self.BG_CARD,
+            cursor="hand2",
+            font=("Meiryo UI", 8, "bold"),
+        )
+        lbl_ref.pack(side=tk.RIGHT)
+        lbl_ref.bind("<Button-1>", lambda e: self.select_folder())
+
+        self.dir_var = tk.StringVar()
+        self.dir_field = ModernComboInput(
+            left_body,
+            variable=self.dir_var,
+            on_change=self._schedule_save_layout,
+            bg_outer=self.BG_CARD,
+            bg_field=self.BG_SURFACE,
+            height=28,
+            font=font_norm,
+        )
+        self.dir_field.pack(fill=tk.X, padx=12, pady=(0, 4))
+
+        self.sub_var = tk.BooleanVar(value=True)
+        ModernCheckbutton(
+            left_body,
+            text="サブフォルダも対象にする",
+            variable=self.sub_var,
+            bg_outer=self.BG_CARD,
+            command=self._schedule_save_layout,
+            font=font_norm,
+        ).pack(fill=tk.X, padx=12, pady=(0, 4))
+
+        tk.Label(
+            left_body, text="ファイル名フィルタ", anchor="w", bg=self.BG_CARD, fg=self.TEXT_SUB, font=("Meiryo UI", 8)
+        ).pack(fill=tk.X, padx=14, pady=(0, 1))
+        self.filter_var = tk.StringVar(value=self.DEFAULT_FILTER)
+        self.filter_field = ModernComboInput(
+            left_body,
+            variable=self.filter_var,
+            values=self.WEB_FILTER_PRESETS,
+            on_change=self._schedule_save_layout,
+            bg_outer=self.BG_CARD,
+            bg_field=self.BG_SURFACE,
+            height=28,
+            font=font_norm,
+        )
+        self.filter_field.pack(fill=tk.X, padx=12, pady=(0, 4))
+
+        tk.Label(
+            left_body, text="除外フォルダ・パターン", anchor="w", bg=self.BG_CARD, fg=self.TEXT_SUB, font=("Meiryo UI", 8)
+        ).pack(fill=tk.X, padx=14, pady=(0, 1))
+        self.exclude_var = tk.StringVar(value=self.DEFAULT_EXCLUDE)
+        self.exclude_field = ModernComboInput(
+            left_body,
+            variable=self.exclude_var,
+            values=self.EXCLUDE_PRESETS,
+            on_change=self._schedule_save_layout,
+            bg_outer=self.BG_CARD,
+            bg_field=self.BG_SURFACE,
+            height=28,
+            font=font_norm,
+        )
+        self.exclude_field.pack(fill=tk.X, padx=12, pady=(0, 4))
+
+        tk.Label(
+            left_body, text="読み込み文字コード", anchor="w", bg=self.BG_CARD, fg=self.TEXT_SUB, font=("Meiryo UI", 8)
+        ).pack(fill=tk.X, padx=14, pady=(0, 1))
+        self.encoding_var = tk.StringVar(value=self.DEFAULT_ENCODING)
+        self.enc_field = ModernSelectBox(
+            left_body,
+            variable=self.encoding_var,
+            values=self.ENCODING_OPTIONS,
+            on_change=self._schedule_save_layout,
+            bg_outer=self.BG_CARD,
+            bg_field=self.BG_SURFACE,
+            height=28,
+            font=font_norm,
+        )
+        self.enc_field.pack(fill=tk.X, padx=12, pady=(0, 4))
+
+        lbl_set_before = tk.Label(
+            left_body,
+            text="検索テキスト読込 / プリセット ▾",
+            fg=self.ACCENT_BLUE,
+            bg=self.BG_CARD,
+            cursor="hand2",
+            anchor="w",
+            font=("Meiryo UI", 8),
+        )
+        lbl_set_before.pack(fill=tk.X, padx=14, pady=(2, 2))
+        lbl_set_before.bind("<Button-1>", lambda e: self.show_text_helper_menu(e, is_before=True))
+
+        self._add_card_divider(left_body)
+
+        self._add_step_header(left_body, "2", "対象ファイルの抽出", top_pad=2)
+
+        btn_search_frame = tk.Frame(left_body, bg=self.BG_CARD)
+        btn_search_frame.pack(fill=tk.X, padx=12, pady=(2, 3))
+        self.btn_search = RoundedButton(
+            btn_search_frame,
+            text="検索実行",
+            command=self.start_search,
+            bg_outer=self.BG_CARD,
+            variant="primary",
+            width=142,
+            height=29,
+            radius=8,
+            font=("Meiryo UI", 9, "bold"),
+        )
+        self.btn_search.pack(side=tk.LEFT, padx=(0, 6))
+
+        self.btn_search_stop = RoundedButton(
+            btn_search_frame,
+            text="中断",
+            command=self.request_stop,
+            bg_outer=self.BG_CARD,
+            variant="secondary",
+            width=76,
+            height=29,
+            radius=8,
+        )
+        self.btn_search_stop.set_state(tk.DISABLED)
+        self.btn_search_stop.pack(side=tk.LEFT)
+
+        self._add_card_divider(left_body)
+
+        self._add_step_header(left_body, "3", "出力・改行・日付保持", top_pad=2)
+
+        tk.Label(
+            left_body, text="保存時の改行コード", anchor="w", bg=self.BG_CARD, fg=self.TEXT_SUB, font=("Meiryo UI", 8)
+        ).pack(fill=tk.X, padx=14, pady=(0, 1))
+        self.newline_var = tk.StringVar(value=self.DEFAULT_NEWLINE)
+        self.nl_field = ModernSelectBox(
+            left_body,
+            variable=self.newline_var,
+            values=self.NEWLINE_OPTIONS,
+            on_change=self._schedule_save_layout,
+            bg_outer=self.BG_CARD,
+            bg_field=self.BG_SURFACE,
+            height=28,
+            font=font_norm,
+        )
+        self.nl_field.pack(fill=tk.X, padx=12, pady=(0, 4))
+
+        ModernCheckbutton(
+            left_body,
+            text="ファイルの日付を保持する",
+            variable=self.preserve_dates_var,
+            bg_outer=self.BG_CARD,
+            command=self._on_toggle_preserve_dates_sidebar,
+            font=font_norm,
+        ).pack(fill=tk.X, padx=12, pady=(0, 2))
+
+        lbl_set_after = tk.Label(
+            left_body,
+            text="置換後テキスト読込 / プリセット ▾",
+            fg=self.ACCENT_BLUE,
+            bg=self.BG_CARD,
+            cursor="hand2",
+            anchor="w",
+            font=("Meiryo UI", 8),
+        )
+        lbl_set_after.pack(fill=tk.X, padx=14, pady=(2, 2))
+        lbl_set_after.bind("<Button-1>", lambda e: self.show_text_helper_menu(e, is_before=False))
+
+        self._add_card_divider(left_body)
+
+        self._add_step_header(left_body, "4", "一括置換の実行", top_pad=2)
+
+        btn_replace_frame = tk.Frame(left_body, bg=self.BG_CARD)
+        btn_replace_frame.pack(fill=tk.X, padx=12, pady=(2, 4))
+        self.btn_replace = RoundedButton(
+            btn_replace_frame,
+            text="置換実行",
+            command=self.start_replace,
+            bg_outer=self.BG_CARD,
+            variant="success",
+            width=142,
+            height=29,
+            radius=8,
+            font=("Meiryo UI", 9, "bold"),
+        )
+        self.btn_replace.pack(side=tk.LEFT, padx=(0, 6))
+
+        self.btn_replace_stop = RoundedButton(
+            btn_replace_frame,
+            text="中断",
+            command=self.request_stop,
+            bg_outer=self.BG_CARD,
+            variant="secondary",
+            width=76,
+            height=29,
+            radius=8,
+        )
+        self.btn_replace_stop.set_state(tk.DISABLED)
+        self.btn_replace_stop.pack(side=tk.LEFT)
+
+        self.progress = ttk.Progressbar(
+            left_body,
+            mode="indeterminate",
+            maximum=100,
+            style="Modern.Horizontal.TProgressbar",
+        )
+        self.progress["value"] = 0
+
+        self._build_pulse_loader(left_body)
+
+    def _build_pulse_loader(self, parent: tk.Widget):
+        self.loader_canvas = tk.Canvas(
+            parent,
+            width=120,
+            height=28,
+            bg=self.BG_CARD,
+            highlightthickness=0,
+        )
+        self.loader_canvas.pack(pady=(2, 4))
+        self._draw_pulse_frame(active=False)
+
+    def _draw_pulse_frame(self, active: bool):
+        c = self.loader_canvas
+        c.delete("all")
+        cy = 14.0
+        centers_x = [40.0, 60.0, 80.0]
+
+        for idx, cx in enumerate(centers_x):
+            if not active:
+                r = 3.5
+                color = "#e2e8f0"
+                y_offset = 0.0
+            else:
+                wave = math.sin(self.anim_phase - idx * 1.15)
+                norm = (wave + 1.0) / 2.0
+                r = 3.5 + norm * 2.5
+                y_offset = -wave * 3.5
+                if norm > 0.66:
+                    color = "#2563eb"
+                elif norm > 0.33:
+                    color = "#60a5fa"
+                else:
+                    color = "#bfdbfe"
+
+            c.create_oval(
+                cx - r,
+                cy + y_offset - r,
+                cx + r,
+                cy + y_offset + r,
+                fill=color,
+                outline="",
+                width=0,
+            )
+
+    def _start_loader(self):
+        if self.is_loading_anim:
+            return
+        self.is_loading_anim = True
+        self._animate_loader()
+
+    def _animate_loader(self):
+        if not self.is_loading_anim:
+            return
+        self._draw_pulse_frame(active=True)
+        self.anim_phase += 0.35
+        self.anim_after_id = self.root.after(45, self._animate_loader)
+
+    def _stop_loader(self):
+        self.is_loading_anim = False
+        if self.anim_after_id is not None:
+            self.root.after_cancel(self.anim_after_id)
+            self.anim_after_id = None
+        self._draw_pulse_frame(active=False)
+
+    def _build_right_panes(self, parent: tk.Widget):
+        self.right_paned = tk.PanedWindow(
+            parent, orient=tk.VERTICAL, sashwidth=8, sashrelief=tk.FLAT, bg=self.BG_APP
+        )
+        self.right_paned.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.right_paned.bind("<ButtonRelease-1>", lambda e: self._schedule_save_layout())
+
+        top_card = RoundedCard(
+            self.right_paned,
+            bg_outer=self.BG_APP,
+            bg_card=self.BG_CARD,
+            border_color=self.BORDER_SOFT,
+            radius=12,
+        )
+        self.right_paned.add(top_card, height=int(self.DEFAULT_RIGHT_PANED_SASH))
+        top_body = top_card.inner
+
+        top_bar = tk.Frame(top_body, bg=self.BG_CARD, height=34)
+        top_bar.pack(fill=tk.X, padx=12, pady=(8, 4))
+        tk.Label(
+            top_bar,
+            text="置換テキストの編集",
+            bg=self.BG_CARD,
+            fg=self.TEXT_MAIN,
+            font=("Meiryo UI", 10, "bold"),
+        ).pack(side=tk.LEFT)
+
+        RoundedButton(
+            top_bar,
+            text="プリセット...",
+            command=self.open_preset_dialog,
+            bg_outer=self.BG_CARD,
+            variant="subtle",
+            width=82,
+            height=24,
+            radius=6,
+            font=("Meiryo UI", 8),
+        ).pack(side=tk.LEFT, padx=(8, 4))
+
+        RoundedButton(
+            top_bar,
+            text="⇅ 入替",
+            command=self.swap_search_replace_texts,
+            bg_outer=self.BG_CARD,
+            variant="subtle",
+            width=66,
+            height=24,
+            radius=6,
+            font=("Meiryo UI", 8),
+        ).pack(side=tk.LEFT)
+
+        self.btn_redo = RoundedButton(
+            top_bar,
+            text="やり直し",
+            command=self.edit_redo,
+            bg_outer=self.BG_CARD,
+            variant="subtle",
+            width=68,
+            height=24,
+            radius=6,
+            font=("Meiryo UI", 8),
+        )
+        self.btn_redo.pack(side=tk.RIGHT, padx=(4, 0))
+        self.btn_redo.set_state(tk.DISABLED)
+
+        self.btn_undo = RoundedButton(
+            top_bar,
+            text="元に戻す",
+            command=self.edit_undo,
+            bg_outer=self.BG_CARD,
+            variant="subtle",
+            width=68,
+            height=24,
+            radius=6,
+            font=("Meiryo UI", 8),
+        )
+        self.btn_undo.pack(side=tk.RIGHT, padx=4)
+        self.btn_undo.set_state(tk.DISABLED)
+
+        self.text_paned = tk.PanedWindow(
+            top_body, orient=tk.HORIZONTAL, sashwidth=8, sashrelief=tk.FLAT, bg=self.BG_CARD
+        )
+        self.text_paned.pack(fill=tk.BOTH, expand=True, padx=12, pady=(2, 10))
+        self.text_paned.bind("<Configure>", lambda _e: self._apply_auto_sizer("equal"))
+        self.text_paned.bind("<ButtonRelease-1>", lambda _e: self._schedule_save_layout())
+
+        before_wrap = tk.Frame(self.text_paned, bg=self.BG_CARD)
+        self.text_paned.add(before_wrap, minsize=120)
+        tk.Label(
+            before_wrap,
+            text="検索するテキスト",
+            anchor="w",
+            bg=self.BG_CARD,
+            fg=self.TEXT_SUB,
+            font=("Meiryo UI", 8, "bold"),
+        ).pack(fill=tk.X, padx=2, pady=(0, 3))
+
+        before_field = RoundedField(
+            before_wrap,
+            bg_outer=self.BG_CARD,
+            bg_field=self.BG_SURFACE,
+            radius=9,
+            height=None,
+            pad_x=2,
+            pad_y=2,
+        )
+        before_field.pack(fill=tk.BOTH, expand=True)
+        self.before_text, self.before_vsb, self.before_hsb = self._create_scrolled_text(
+            before_field.inner, self.BG_SURFACE
+        )
+        self.before_text.bind("<<Modified>>", self._on_before_text_modified)
+        self.before_text.bind("<FocusIn>", lambda e: self._on_editor_focus_in("before", before_field))
+        self.before_text.bind("<FocusOut>", lambda e: before_field.set_focus(False))
+
+        after_wrap = tk.Frame(self.text_paned, bg=self.BG_CARD)
+        self.text_paned.add(after_wrap, minsize=120)
+        tk.Label(
+            after_wrap,
+            text="置き換えるテキスト",
+            anchor="w",
+            bg=self.BG_CARD,
+            fg=self.TEXT_SUB,
+            font=("Meiryo UI", 8, "bold"),
+        ).pack(fill=tk.X, padx=2, pady=(0, 3))
+
+        after_field = RoundedField(
+            after_wrap,
+            bg_outer=self.BG_CARD,
+            bg_field=self.BG_SURFACE,
+            radius=9,
+            height=None,
+            pad_x=2,
+            pad_y=2,
+        )
+        after_field.pack(fill=tk.BOTH, expand=True)
+        self.after_text, self.after_vsb, self.after_hsb = self._create_scrolled_text(
+            after_field.inner, self.BG_SURFACE
+        )
+        self.after_text.bind("<<Modified>>", self._on_after_text_modified)
+        self.after_text.bind("<FocusIn>", lambda e: self._on_editor_focus_in("after", after_field))
+        self.after_text.bind("<FocusOut>", lambda e: after_field.set_focus(False))
+
+        self.before_text.configure(
+            yscrollcommand=lambda f, l: self._sync_yview_from(
+                self.before_text, self.after_text, self.before_vsb, f, l
+            ),
+            xscrollcommand=lambda f, l: self._sync_xview_from(
+                self.before_text, self.after_text, self.before_hsb, f, l
+            ),
+        )
+        self.after_text.configure(
+            yscrollcommand=lambda f, l: self._sync_yview_from(
+                self.after_text, self.before_text, self.after_vsb, f, l
+            ),
+            xscrollcommand=lambda f, l: self._sync_xview_from(
+                self.after_text, self.before_text, self.after_hsb, f, l
+            ),
+        )
+
+        bottom_card = RoundedCard(
+            self.right_paned,
+            bg_outer=self.BG_APP,
+            bg_card=self.BG_CARD,
+            border_color=self.BORDER_SOFT,
+            radius=12,
+        )
+        self.right_paned.add(bottom_card)
+        bottom_body = bottom_card.inner
+
+        bottom_bar = tk.Frame(bottom_body, bg=self.BG_CARD, height=34)
+        bottom_bar.pack(fill=tk.X, padx=12, pady=(8, 4))
+        tk.Label(
+            bottom_bar,
+            text="抽出ファイル一覧",
+            bg=self.BG_CARD,
+            fg=self.TEXT_MAIN,
+            font=("Meiryo UI", 10, "bold"),
+        ).pack(side=tk.LEFT)
+
+        RoundedButton(
+            bottom_bar,
+            text="表示項目の調整...",
+            command=self.open_column_settings_dialog,
+            bg_outer=self.BG_CARD,
+            variant="subtle",
+            width=116,
+            height=26,
+            radius=7,
+            font=("Meiryo UI", 8),
+        ).pack(side=tk.RIGHT)
+
+        self.tree_outer_field = RoundedField(
+            bottom_body,
+            bg_outer=self.BG_CARD,
+            bg_field=self.BG_CARD,
+            border_color=self.BORDER_INPUT,
+            focus_color=self.ACCENT_BLUE,
+            radius=9,
+            height=None,
+            pad_x=2,
+            pad_y=2,
+        )
+        self.tree_outer_field.pack(fill=tk.BOTH, expand=True, padx=12, pady=(2, 10))
+        self.tree_frame = tk.Frame(self.tree_outer_field.inner, bg=self.BG_CARD)
+        self.tree_frame.pack(fill=tk.BOTH, expand=True)
+
+        col_ids = [col[0] for col in self.ALL_COLUMNS]
+        self.tree = ttk.Treeview(
+            self.tree_frame,
+            columns=col_ids,
+            show="tree headings",
+            selectmode="extended",
+            style="Modern.Treeview",
+        )
+
+        self.tree.tag_configure("evenrow", background="#ffffff")
+        self.tree.tag_configure("oddrow", background="#f8fafc")
+
+        self.tree.heading("#0", text="対象")
+        self.tree.column(
+            "#0", width=self.DEFAULT_COL_WIDTH_CHECK, minwidth=36, anchor="center", stretch=False
+        )
+
+        for col_id, col_title, col_width, col_anchor in self.ALL_COLUMNS:
+            self.tree.heading(col_id, text=col_title)
+            self.tree.column(col_id, width=col_width, minwidth=36, anchor=col_anchor, stretch=True)
+
+        vsb = ModernScrollbar(
+            self.tree_frame,
+            orient=tk.VERTICAL,
+            command=self.tree.yview,
+            bg_track=self.BG_CARD,
+            thickness=9,
+        )
+        hsb = ModernScrollbar(
+            self.tree_frame,
+            orient=tk.HORIZONTAL,
+            command=self._on_tree_xscroll,
+            bg_track=self.BG_CARD,
+            thickness=9,
+        )
+        self.tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
+        vsb.grid_remove()
+        hsb.grid_remove()
+        self.tree_frame.grid_rowconfigure(0, weight=1)
+        self.tree_frame.grid_columnconfigure(0, weight=1)
+
+        self.tree.bind("<Button-1>", self._on_tree_click)
+        self.tree.bind("<space>", self._on_tree_space)
+        self.tree.bind("<Double-1>", self._on_tree_double_click)
+        self.tree.bind("<Button-3>", self._on_tree_right_click)
+        self.tree.bind("<Configure>", self._on_tree_geometry_changed)
+        self.tree.bind("<B1-Motion>", lambda e: self.root.after_idle(self._update_column_dividers))
+        self.tree.bind("<ButtonRelease-1>", self._on_tree_button_release)
+        self.tree.bind("<FocusIn>", lambda _e: self.tree_outer_field.set_focus(True), add="+")
+        self.tree.bind("<FocusOut>", lambda _e: self.tree_outer_field.set_focus(False), add="+")
+
+    def _on_editor_focus_in(self, mode: str, field: RoundedField):
+        field.set_focus(True)
+        self._last_editable_widget = self.before_text if mode == "before" else self.after_text
+        self._apply_auto_sizer(mode)
+        self._refresh_undo_redo_buttons()
+
+    def _on_before_text_modified(self, _event):
+        if self.before_text.edit_modified():
+            self.before_text.edit_modified(False)
+            self._schedule_save_texts()
+            self._refresh_undo_redo_buttons()
+            self._schedule_text_decorations("before", self.before_text)
+
+    def _on_after_text_modified(self, _event):
+        if self.after_text.edit_modified():
+            self.after_text.edit_modified(False)
+            self._schedule_save_texts()
+            self._refresh_undo_redo_buttons()
+            self._schedule_text_decorations("after", self.after_text)
+
+    def _refresh_undo_redo_buttons(self):
+        if not hasattr(self, "btn_undo") or not hasattr(self, "btn_redo"):
+            return
+        w = self._get_active_editable_widget()
+        target = w if isinstance(w, tk.Text) else self.before_text
+
+        can_undo = False
+        try:
+            can_undo = bool(int(target.tk.call(target._w, "edit", "canundo")))
+        except tk.TclError:
+            can_undo = False
+
+        can_redo = False
+        try:
+            can_redo = bool(int(target.tk.call(target._w, "edit", "canredo")))
+        except tk.TclError:
+            can_redo = False
+
+        self.btn_undo.set_state(tk.NORMAL if can_undo else tk.DISABLED)
+        self.btn_redo.set_state(tk.NORMAL if can_redo else tk.DISABLED)
+
+    def _on_tree_geometry_changed(self, event):
+        last_w = getattr(self, "_last_tree_width", None)
+        if last_w is None or abs(event.width - last_w) >= 4:
+            self._last_tree_width = event.width
+            self._auto_fit_column_widths()
+        self.root.after_idle(self._update_column_dividers)
+        self._schedule_save_layout()
+
+    def _on_tree_button_release(self, _event):
+        self.root.after_idle(self._update_column_dividers)
+        self._schedule_save_layout()
+
+    def _create_scrolled_text(
+        self, parent: tk.Widget, bg_color: str
+    ) -> tuple[tk.Text, ModernScrollbar, ModernScrollbar]:
+        container = tk.Frame(parent, bg=bg_color)
+        container.pack(fill=tk.BOTH, expand=True)
+
+        txt = tk.Text(
+            container,
+            wrap=tk.NONE,
+            undo=True,
+            font=("Meiryo UI", self.editor_font_size),
+            bg=bg_color,
+            fg=self.TEXT_MAIN,
+            insertbackground=self.ACCENT_BLUE,
+            selectbackground="#bfdbfe",
+            selectforeground=self.TEXT_MAIN,
+            bd=0,
+            highlightthickness=0,
+            padx=4,
+            pady=2,
+        )
+        self._configure_text_graphical_tags(txt)
+
+        vsb = ModernScrollbar(
+            container,
+            orient=tk.VERTICAL,
+            command=txt.yview,
+            bg_track=bg_color,
+            thickness=9,
+        )
+        hsb = ModernScrollbar(
+            container,
+            orient=tk.HORIZONTAL,
+            command=txt.xview,
+            bg_track=bg_color,
+            thickness=9,
+        )
+        txt.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+
+        txt.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
+        vsb.grid_remove()
+        hsb.grid_remove()
+        container.grid_rowconfigure(0, weight=1)
+        container.grid_columnconfigure(0, weight=1)
+        return txt, vsb, hsb
+
+    def _apply_visible_columns(self, auto_fit: bool = True):
+        self.tree["displaycolumns"] = self.visible_columns
+        if auto_fit:
+            self._auto_fit_column_widths()
+        else:
+            self._apply_saved_column_widths()
+        self.root.after_idle(self._update_column_dividers)
+
+    def reset_column_widths(self):
+        self._auto_fit_column_widths()
+        for cid, w_val in self.saved_col_widths.items():
+            self._set_setting(f"col_width_{cid}", str(w_val))
+        self.root.after_idle(self._update_column_dividers)
+
+    def _on_tree_xscroll(self, *args):
+        self.tree.xview(*args)
+        self.root.after_idle(self._update_column_dividers)
+
+    def _update_column_dividers(self):
+        for div in self.col_dividers:
+            div.destroy()
+        self.col_dividers.clear()
+
+        tree_w = self.tree.winfo_width()
+        tree_h = self.tree.winfo_height()
+        if tree_w <= 10 or tree_h <= 10:
+            return
+
+        active_cols = ["#0"] + list(self.tree["displaycolumns"])
+        col_widths = [int(self.tree.column(c, "width")) for c in active_cols]
+        total_col_w = sum(col_widths)
+        x_start_frac, _ = self.tree.xview()
+        scroll_offset = int(round(x_start_frac * total_col_w))
+
+        cum_x = -scroll_offset
+        for w in col_widths:
+            cum_x += w
+            if 1 <= cum_x < tree_w - 1:
+                line = tk.Frame(self.tree, width=1, bg=self.DIVIDER_COLOR)
+                line.place(x=cum_x, y=0, height=tree_h)
+                self.col_dividers.append(line)
+
+    def open_column_settings_dialog(self):
+        dlg = tk.Toplevel(self.root)
+        dlg.title("表示項目の調整")
+        dlg.geometry("350x330")
+        dlg.resizable(False, False)
+        dlg.configure(bg=self.BG_CARD)
+        dlg.transient(self.root)
+        dlg.grab_set()
+        apply_titlebar_color(dlg, self.BG_CARD)
+
+        frame = tk.Frame(dlg, bg=self.BG_CARD, padx=20, pady=16)
+        frame.pack(fill=tk.BOTH, expand=True)
+
+        tk.Label(
+            frame,
+            text="一覧に表示する項目（選択数に応じて列幅を自動調整）",
+            bg=self.BG_CARD,
+            fg=self.TEXT_MAIN,
+            font=("Meiryo UI", 9, "bold"),
+        ).pack(anchor="w", pady=(0, 8))
+
+        col_vars: dict[str, tk.BooleanVar] = {}
+        for col_id, col_title, _, _ in self.ALL_COLUMNS:
+            var = tk.BooleanVar(value=(col_id in self.visible_columns))
+            col_vars[col_id] = var
+            ModernCheckbutton(
+                frame,
+                text=col_title,
+                variable=var,
+                bg_outer=self.BG_CARD,
+                font=("Meiryo UI", 9),
+            ).pack(fill=tk.X, pady=2)
+
+        def reset_default():
+            for cid, var in col_vars.items():
+                var.set(cid in self.DEFAULT_VISIBLE_COLS)
+
+        def apply_and_close():
+            selected = [cid for cid, _, _, _ in self.ALL_COLUMNS if col_vars[cid].get()]
+            if not selected:
+                ModernDialog.show_warning(
+                    dlg, "確認", "少なくとも1つの項目を表示対象に選択してください。"
+                )
+                return
+            self.visible_columns = selected
+            self._apply_visible_columns(auto_fit=True)
+            self._set_setting("visible_columns", ",".join(selected))
+            for cid, w_val in self.saved_col_widths.items():
+                self._set_setting(f"col_width_{cid}", str(w_val))
+            dlg.destroy()
+
+        btn_row = tk.Frame(frame, bg=self.BG_CARD)
+        btn_row.pack(fill=tk.X, pady=(14, 0))
+
+        RoundedButton(
+            btn_row,
+            text="初期値に戻す",
+            command=reset_default,
+            bg_outer=self.BG_CARD,
+            variant="subtle",
+            width=96,
+            height=28,
+            radius=7,
+            font=("Meiryo UI", 8),
+        ).pack(side=tk.LEFT)
+
+        RoundedButton(
+            btn_row,
+            text="キャンセル",
+            command=dlg.destroy,
+            bg_outer=self.BG_CARD,
+            variant="secondary",
+            width=82,
+            height=28,
+            radius=7,
+        ).pack(side=tk.RIGHT, padx=(6, 0))
+
+        RoundedButton(
+            btn_row,
+            text="OK",
+            command=apply_and_close,
+            bg_outer=self.BG_CARD,
+            variant="primary",
+            width=76,
+            height=28,
+            radius=7,
+            font=("Meiryo UI", 9, "bold"),
+        ).pack(side=tk.RIGHT)
+
+        dlg.update_idletasks()
+        px = self.root.winfo_rootx() + (self.root.winfo_width() - dlg.winfo_width()) // 2
+        py = self.root.winfo_rooty() + (self.root.winfo_height() - dlg.winfo_height()) // 2
+        dlg.geometry(f"+{max(20, px)}+{max(20, py)}")
+
+    def _refresh_row_stripes(self):
+        for idx, item_id in enumerate(self.tree.get_children()):
+            tag = "evenrow" if idx % 2 == 0 else "oddrow"
+            self.tree.item(item_id, tags=(tag,))
+
+    def swap_search_replace_texts(self):
+        b_val = self.before_text.get("1.0", "end-1c")
+        a_val = self.after_text.get("1.0", "end-1c")
+        if not b_val and not a_val:
+            return
+        self.before_text.delete("1.0", tk.END)
+        self.before_text.insert("1.0", a_val)
+        self.after_text.delete("1.0", tk.END)
+        self.after_text.insert("1.0", b_val)
+        self._schedule_save_texts()
+        self._refresh_undo_redo_buttons()
+        self._apply_text_decorations_all()
+        self.status_msg_var.set("検索テキストと置換後テキストを入れ替えました")
+
+    def _bind_shortcuts_and_context_menus(self):
+        editable_widgets = [
+            self.before_text,
+            self.after_text,
+            self.dir_field.entry,
+            self.filter_field.entry,
+            self.exclude_field.entry,
+        ]
+        for widget in editable_widgets:
+            widget.bind("<Button-3>", self._show_text_context_menu)
+            widget.bind(
+                "<FocusIn>",
+                lambda e, w=widget: setattr(self, "_last_editable_widget", w),
+                add="+",
+            )
+
+        self.root.bind("<Control-n>", lambda e: self.new_process())
+        self.root.bind("<Control-s>", lambda e: self.save_log())
+        self.root.bind("<Control-r>", lambda e: self.start_replace())
+        self.root.bind("<F5>", lambda e: self.start_search())
+        self.root.bind("<Escape>", lambda e: self.request_stop())
+        self.root.bind("<F1>", lambda e: self.show_help_dialog())
+
+        for other_w in (
+            self.dir_field.entry,
+            self.filter_field.entry,
+            self.exclude_field.entry,
+            self.tree,
+        ):
+            other_w.bind("<FocusIn>", lambda e: self._apply_auto_sizer("equal"), add="+")
+
+    def _build_text_history_items(self, widget: tk.Text, category: str) -> list[dict]:
+        items = self._get_history(category)
+        if not items:
+            return [{"label": "（履歴はまだありません）", "disabled": True}]
+
+        result = []
+        for text_val in items:
+            first_line = text_val.splitlines()[0] if text_val.splitlines() else ""
+            if len(first_line) > 36:
+                first_line = first_line[:36] + "..."
+            line_count = text_val.count("\n") + 1
+            suffix = f" ({line_count}行)" if line_count > 1 else ""
+            label = f"{first_line}{suffix}"
+            result.append(
+                {
+                    "label": label,
+                    "command": lambda v=text_val, w=widget: self._replace_text_widget_content(w, v),
+                }
+            )
+        return result
+
+    def _build_preset_submenu_items(self) -> list[dict]:
+        presets = self._get_presets()
+        if not presets:
+            return [{"label": "（プリセットはまだありません）", "disabled": True}]
+        items = []
+        for p_item in presets:
+            items.append(
+                {
+                    "label": p_item["name"],
+                    "command": lambda item=p_item: self._apply_preset_record(item),
+                }
+            )
+        return items
+
+    def _apply_preset_record(self, preset: dict):
+        self._replace_text_widget_content(self.before_text, preset.get("before_text", ""))
+        self._replace_text_widget_content(self.after_text, preset.get("after_text", ""))
+        pd = bool(preset.get("preserve_dates", False))
+        pm = bool(preset.get("preserve_mtime", False)) if pd else False
+        pc = bool(preset.get("preserve_ctime", False)) if pd else False
+        pa = bool(preset.get("preserve_atime", False)) if pd else False
+        any_sub = bool(pm or pc or pa)
+        self.preserve_dates_var.set(any_sub)
+        self.preserve_mtime_var.set(pm if any_sub else False)
+        self.preserve_ctime_var.set(pc if any_sub else False)
+        self.preserve_atime_var.set(pa if any_sub else False)
+        self._schedule_save_layout()
+        self._refresh_undo_redo_buttons()
+        self.status_msg_var.set(
+            f"プリセット「{preset.get('name', '')}」を反映（{self._get_date_mode_summary()}）"
+        )
+
+    def _replace_text_widget_content(self, widget: tk.Text, value: str):
+        widget.delete("1.0", tk.END)
+        widget.insert("1.0", value)
+        self._schedule_save_texts()
+        self._refresh_undo_redo_buttons()
+        self._apply_text_decorations_all()
+
+    def _show_text_context_menu(self, event):
+        widget = event.widget
+        widget.focus_set()
+        self._last_editable_widget = widget
+
+        is_text_widget = isinstance(widget, tk.Text)
+        has_selection = False
+        if is_text_widget:
+            has_selection = bool(widget.tag_ranges(tk.SEL))
+        elif isinstance(widget, tk.Entry):
+            has_selection = widget.selection_present()
+
+        has_clipboard = False
+        try:
+            clip = self.root.clipboard_get()
+            has_clipboard = bool(clip)
+        except tk.TclError:
+            has_clipboard = False
+
+        menu_items: list[dict] = []
+        if is_text_widget:
+            menu_items.extend(
+                [
+                    {"label": "元に戻す(U)", "accelerator": "Ctrl+Z", "command": self.edit_undo},
+                    {"label": "やり直し(R)", "accelerator": "Ctrl+Y", "command": self.edit_redo},
+                    {"type": "separator"},
+                ]
+            )
+
+        menu_items.extend(
+            [
+                {
+                    "label": "切り取り(T)",
+                    "accelerator": "Ctrl+X",
+                    "disabled": not has_selection,
+                    "command": self.edit_cut,
+                },
+                {
+                    "label": "コピー(C)",
+                    "accelerator": "Ctrl+C",
+                    "disabled": not has_selection,
+                    "command": self.edit_copy,
+                },
+                {
+                    "label": "貼り付け(P)",
+                    "accelerator": "Ctrl+V",
+                    "disabled": not has_clipboard,
+                    "command": self.edit_paste,
+                },
+                {
+                    "label": "削除(D)",
+                    "disabled": not has_selection,
+                    "command": self.edit_delete,
+                },
+                {"type": "separator"},
+                {"label": "すべて選択(A)", "accelerator": "Ctrl+A", "command": self.edit_select_all},
+            ]
+        )
+
+        if widget == self.before_text:
+            menu_items.extend(
+                [
+                    {"type": "separator"},
+                    {"label": "検索・置換テキストを入れ替え", "command": self.swap_search_replace_texts},
+                    {
+                        "label": "保存済みの入力履歴から読込",
+                        "submenu": self._build_text_history_items(
+                            self.before_text, "before_text_hist"
+                        ),
+                    },
+                    {
+                        "label": "プリセットから読込",
+                        "submenu": self._build_preset_submenu_items(),
+                    },
+                ]
+            )
+        elif widget == self.after_text:
+            menu_items.extend(
+                [
+                    {"type": "separator"},
+                    {"label": "検索・置換テキストを入れ替え", "command": self.swap_search_replace_texts},
+                    {
+                        "label": "保存済みの入力履歴から読込",
+                        "submenu": self._build_text_history_items(
+                            self.after_text, "after_text_hist"
+                        ),
+                    },
+                    {
+                        "label": "プリセットから読込",
+                        "submenu": self._build_preset_submenu_items(),
+                    },
+                ]
+            )
+
+        popup = ModernPopupMenu(self.root, items=menu_items, min_width=215, bg_outer=self.BG_APP)
+        serial = getattr(event, "serial", None)
+        popup.show_at(event.x_root, event.y_root, event_serial=serial)
+        return "break"
+
+    def _get_active_editable_widget(self):
+        w = self.root.focus_get()
+        if isinstance(w, (tk.Text, tk.Entry)) or w == self.tree:
+            return w
+        return self._last_editable_widget
+
+    def edit_undo(self):
+        w = self._get_active_editable_widget()
+        if isinstance(w, tk.Text):
+            try:
+                w.edit_undo()
+            except tk.TclError:
+                pass
+        self._refresh_undo_redo_buttons()
+        self._apply_text_decorations_all()
+
+    def edit_redo(self):
+        w = self._get_active_editable_widget()
+        if isinstance(w, tk.Text):
+            try:
+                w.edit_redo()
+            except tk.TclError:
+                pass
+        self._refresh_undo_redo_buttons()
+        self._apply_text_decorations_all()
+
+    def edit_cut(self):
+        w = self._get_active_editable_widget()
+        if w is not None:
+            w.focus_set()
+            w.event_generate("<<Cut>>")
+
+    def edit_copy(self):
+        w = self._get_active_editable_widget()
+        if w is not None:
+            w.focus_set()
+            w.event_generate("<<Copy>>")
+
+    def edit_paste(self):
+        w = self._get_active_editable_widget()
+        if w is not None:
+            w.focus_set()
+            w.event_generate("<<Paste>>")
+
+    def edit_delete(self):
+        w = self._get_active_editable_widget()
+        if isinstance(w, tk.Text):
+            try:
+                w.delete(tk.SEL_FIRST, tk.SEL_LAST)
+            except tk.TclError:
+                pass
+        elif isinstance(w, tk.Entry):
+            if w.selection_present():
+                w.delete(tk.SEL_FIRST, tk.SEL_LAST)
+
+    def edit_select_all(self):
+        w = self._get_active_editable_widget()
+        if isinstance(w, tk.Text):
+            w.focus_set()
+            w.tag_add(tk.SEL, "1.0", "end-1c")
+            w.mark_set(tk.INSERT, "end-1c")
+            w.see(tk.INSERT)
+        elif isinstance(w, tk.Entry):
+            w.focus_set()
+            w.selection_range(0, tk.END)
+            w.icursor(tk.END)
+        elif w == self.tree:
+            self.ctx_select_all()
+
+    def _on_toggle_auto_sizer(self):
+        enabled = self.auto_sizer_var.get()
+        self._set_setting("auto_sizer_enabled", "1" if enabled else "0")
+        self._apply_auto_sizer("equal", force=True)
+
+    def _apply_auto_sizer(self, mode: str, force: bool = False):
+        total_w = self.text_paned.winfo_width()
+        if total_w <= 100:
+            return
+        if not force and not self.auto_sizer_var.get():
+            target_x = int(total_w * self.DEFAULT_TEXT_PANED_RATIO)
+        elif mode == "before":
+            target_x = int(total_w * 0.65)
+        elif mode == "after":
+            target_x = int(total_w * 0.35)
+        else:
+            target_x = int(total_w * self.DEFAULT_TEXT_PANED_RATIO)
+        try:
+            self.text_paned.sash_place(0, target_x, 0)
+        except tk.TclError:
+            pass
+
+    def _on_tree_right_click(self, event):
+        region = self.tree.identify("region", event.x, event.y)
+        if region == "heading":
+            self.open_column_settings_dialog()
+            return
+        has_rows = bool(self.tree.get_children())
+        if not has_rows:
+            return
+
+        has_sel = bool(self.tree.selection())
+        items = [
+            {"label": "すべてチェックを入れる", "disabled": not has_rows, "command": self.ctx_check_all},
+            {
+                "label": "チェック済みの行をリストから除外",
+                "disabled": not has_rows,
+                "command": self.ctx_delete_checked,
+            },
+            {
+                "label": "チェック状態をすべて反転",
+                "disabled": not has_rows,
+                "command": self.ctx_invert_checked,
+            },
+            {"type": "separator"},
+            {"label": "すべての行を選択", "disabled": not has_rows, "command": self.ctx_select_all},
+            {
+                "label": "選択中の行をリストから除外",
+                "disabled": not has_sel,
+                "command": self.ctx_delete_selected,
+            },
+            {
+                "label": "行の選択状態を反転",
+                "disabled": not has_rows,
+                "command": self.ctx_invert_selection,
+            },
+            {"type": "separator"},
+            {
+                "label": "選択中の行にチェックを入れる",
+                "disabled": not has_sel,
+                "command": self.ctx_check_selected,
+            },
+            {
+                "label": "選択中の行のチェックを外す",
+                "disabled": not has_sel,
+                "command": self.ctx_uncheck_selected,
+            },
+            {
+                "label": "選択中の行のチェックを反転",
+                "disabled": not has_sel,
+                "command": self.ctx_invert_selected_check,
+            },
+            {"type": "separator"},
+            {"label": "表示項目の調整...", "command": self.open_column_settings_dialog},
+            {"label": "列幅を初期値に戻す", "command": self.reset_column_widths},
+        ]
+        popup = ModernPopupMenu(self.root, items=items, min_width=240, bg_outer=self.BG_APP)
+        serial = getattr(event, "serial", None)
+        popup.show_at(event.x_root, event.y_root, event_serial=serial)
+
+    def _on_tree_click(self, event):
+        region = self.tree.identify("region", event.x, event.y)
+        col = self.tree.identify_column(event.x)
+        item_id = self.tree.identify_row(event.y)
+
+        if not item_id or item_id not in self.item_data:
+            return
+
+        shift_pressed = bool(event.state & 0x0001)
+        ctrl_pressed = bool(event.state & 0x0004)
+
+        if region == "tree" or (region == "cell" and col == "#0"):
+            all_items = list(self.tree.get_children())
+            selected = set(self.tree.selection())
+
+            if shift_pressed and self.last_anchor_item in all_items:
+                idx1 = all_items.index(self.last_anchor_item)
+                idx2 = all_items.index(item_id)
+                start_idx, end_idx = min(idx1, idx2), max(idx1, idx2)
+                range_items = all_items[start_idx : end_idx + 1]
+
+                self.tree.selection_set(range_items)
+                self.tree.focus(item_id)
+                target_state = not self.item_data[item_id]["checked"]
+                for iid in range_items:
+                    self._toggle_check(iid, target_state)
+                return "break"
+
+            if ctrl_pressed:
+                if item_id not in selected:
+                    self.tree.selection_add(item_id)
+                self.tree.focus(item_id)
+                self.last_anchor_item = item_id
+                self._toggle_check(item_id)
+                return "break"
+
+            self.last_anchor_item = item_id
+            if item_id in selected and len(selected) > 1:
+                target_state = not self.item_data[item_id]["checked"]
+                for iid in selected:
+                    self._toggle_check(iid, target_state)
+                return "break"
+
+            self.tree.selection_set(item_id)
+            self.tree.focus(item_id)
+            self._toggle_check(item_id)
+            return "break"
+
+        if not shift_pressed:
+            self.last_anchor_item = item_id
+
+    def _on_tree_space(self, _event):
+        selected = self.tree.selection()
+        if not selected:
+            return "break"
+
+        focused = self.tree.focus()
+        ref_item = focused if (focused in selected and focused in self.item_data) else selected[0]
+        if ref_item not in self.item_data:
+            return "break"
+
+        target_state = not self.item_data[ref_item]["checked"]
+        for iid in selected:
+            if iid in self.item_data:
+                self._toggle_check(iid, target_state)
+        return "break"
+
+    def _on_tree_double_click(self, event):
+        region = self.tree.identify("region", event.x, event.y)
+        col = self.tree.identify_column(event.x)
+        if region == "tree" or (region == "cell" and col == "#0"):
+            return
+        item_id = self.tree.identify_row(event.y)
+        if not item_id or item_id not in self.item_data:
+            return
+
+        full_path = self.item_data[item_id]["full_path"]
+        if not os.path.isfile(full_path):
+            ModernDialog.show_warning(self.root, "確認", f"ファイルが見つかりません:\n{full_path}")
+            return
+
+        self._open_target_file(full_path)
+
+    def _open_target_file(self, filepath: str):
+        try:
+            if self.exec_option_enabled and self.exec_program_path.strip():
+                exe = self.exec_program_path.strip()
+                if not os.path.isfile(exe):
+                    ModernDialog.show_error(
+                        self.root, "エラー", f"指定された外部エディタが見つかりません:\n{exe}"
+                    )
+                    return
+                extra = (
+                    shlex.split(self.exec_extra_args, posix=False)
+                    if self.exec_extra_args.strip()
+                    else []
+                )
+                subprocess.Popen([exe, *extra, filepath], shell=False)
+            else:
+                if hasattr(os, "startfile"):
+                    os.startfile(filepath)
+                elif sys.platform == "darwin":
+                    subprocess.Popen(["open", filepath])
+                else:
+                    subprocess.Popen(["xdg-open", filepath])
+        except Exception as exc:
+            ModernDialog.show_error(self.root, "起動エラー", f"ファイルを開けませんでした:\n{exc}")
+
+    def _toggle_check(self, item_id: str, force_state: bool | None = None):
+        if item_id not in self.item_data:
+            return
+        info = self.item_data[item_id]
+        new_state = (not info["checked"]) if force_state is None else force_state
+        info["checked"] = new_state
+        self.tree.item(item_id, image=self.img_checked if new_state else self.img_unchecked)
+
+    def ctx_check_all(self):
+        for item_id in self.tree.get_children():
+            self._toggle_check(item_id, True)
+
+    def ctx_delete_checked(self):
+        for item_id in list(self.tree.get_children()):
+            if self.item_data[item_id]["checked"]:
+                if self.last_anchor_item == item_id:
+                    self.last_anchor_item = None
+                del self.item_data[item_id]
+                self.tree.delete(item_id)
+        self._refresh_row_stripes()
+        self._update_count_status()
+
+    def ctx_invert_checked(self):
+        for item_id in self.tree.get_children():
+            self._toggle_check(item_id)
+
+    def ctx_select_all(self):
+        self.tree.selection_set(self.tree.get_children())
+
+    def ctx_delete_selected(self):
+        for item_id in self.tree.selection():
+            if self.last_anchor_item == item_id:
+                self.last_anchor_item = None
+            if item_id in self.item_data:
+                del self.item_data[item_id]
+            self.tree.delete(item_id)
+        self._refresh_row_stripes()
+        self._update_count_status()
+
+    def ctx_invert_selection(self):
+        all_items = set(self.tree.get_children())
+        selected = set(self.tree.selection())
+        self.tree.selection_set(list(all_items - selected))
+
+    def ctx_check_selected(self):
+        for item_id in self.tree.selection():
+            self._toggle_check(item_id, True)
+
+    def ctx_uncheck_selected(self):
+        for item_id in self.tree.selection():
+            self._toggle_check(item_id, False)
+
+    def ctx_invert_selected_check(self):
+        for item_id in self.tree.selection():
+            self._toggle_check(item_id)
+
+    def open_preset_dialog(self):
+        dlg = tk.Toplevel(self.root)
+        dlg.title("置換プリセット管理")
+        dlg.geometry("520x380")
+        dlg.resizable(False, False)
+        dlg.configure(bg=self.BG_CARD)
+        dlg.transient(self.root)
+        dlg.grab_set()
+        apply_titlebar_color(dlg, self.BG_CARD)
+
+        font_norm = ("Meiryo UI", 9)
+        name_var = tk.StringVar()
+
+        frame = tk.Frame(dlg, bg=self.BG_CARD, padx=18, pady=14)
+        frame.pack(fill=tk.BOTH, expand=True)
+
+        tk.Label(
+            frame,
+            text="プリセット名（現在の検索・置換テキストと日付保持設定を保存）",
+            bg=self.BG_CARD,
+            fg=self.TEXT_SUB,
+            font=("Meiryo UI", 8),
+        ).pack(anchor="w")
+
+        save_row = tk.Frame(frame, bg=self.BG_CARD)
+        save_row.pack(fill=tk.X, pady=(2, 4))
+
+        name_field = RoundedField(
+            save_row, bg_outer=self.BG_CARD, bg_field=self.BG_SURFACE, radius=7, height=28
+        )
+        name_field.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        name_entry = tk.Entry(
+            name_field.inner,
+            textvariable=name_var,
+            font=font_norm,
+            bg=self.BG_SURFACE,
+            fg=self.TEXT_MAIN,
+            bd=0,
+            highlightthickness=0,
+        )
+        name_entry.pack(fill=tk.BOTH, expand=True)
+        name_entry.bind("<FocusIn>", lambda _e: name_field.set_focus(True))
+        name_entry.bind("<FocusOut>", lambda _e: name_field.set_focus(False))
+
+        tk.Label(
+            frame,
+            text=f"保存対象の日付保持: {self._get_date_mode_summary()}",
+            bg=self.BG_CARD,
+            fg=self.TEXT_SUB,
+            font=("Meiryo UI", 8),
+        ).pack(anchor="w", pady=(0, 8))
+
+        tk.Label(
+            frame,
+            text="保存済みプリセット一覧",
+            bg=self.BG_CARD,
+            fg=self.TEXT_SUB,
+            font=("Meiryo UI", 8),
+        ).pack(anchor="w", pady=(0, 2))
+
+        lb = tk.Listbox(
+            frame,
+            font=font_norm,
+            bg=self.BG_SURFACE,
+            fg=self.TEXT_MAIN,
+            selectbackground="#eff6ff",
+            selectforeground=self.ACCENT_BLUE,
+            relief=tk.SOLID,
+            bd=1,
+            height=9,
+        )
+        lb.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
+
+        preset_cache: list[dict] = []
+
+        def refresh_list():
+            nonlocal preset_cache
+            lb.delete(0, tk.END)
+            preset_cache = self._get_presets()
+            for p_item in preset_cache:
+                b_txt = p_item.get("before_text", "")
+                a_txt = p_item.get("after_text", "")
+                b_one = b_txt.splitlines()[0] if b_txt.splitlines() else "(空)"
+                a_one = a_txt.splitlines()[0] if a_txt.splitlines() else "(空)"
+                if not p_item.get("preserve_dates"):
+                    d_lbl = "日付:オフ"
+                else:
+                    parts = []
+                    if p_item.get("preserve_mtime"):
+                        parts.append("変更")
+                    if p_item.get("preserve_ctime"):
+                        parts.append("作成")
+                    if p_item.get("preserve_atime"):
+                        parts.append("アクセス")
+                    d_lbl = f"日付:{'+'.join(parts) or '対象なし'}"
+                lb.insert(
+                    tk.END,
+                    f"{p_item['name']}   [{b_one[:14]} → {a_one[:14]}]   ({d_lbl})",
+                )
+
+        def on_select_lb(_e):
+            sel = lb.curselection()
+            if sel and sel[0] < len(preset_cache):
+                name_var.set(preset_cache[sel[0]]["name"])
+
+        lb.bind("<<ListboxSelect>>", on_select_lb)
+
+        def save_current():
+            pname = name_var.get().strip()
+            if not pname:
+                ModernDialog.show_warning(dlg, "確認", "プリセット名を入力してください。")
+                return
+            b_str = self.before_text.get("1.0", "end-1c")
+            a_str = self.after_text.get("1.0", "end-1c")
+            if not b_str:
+                ModernDialog.show_warning(
+                    dlg, "確認", "「検索するテキスト」を入力してから保存してください。"
+                )
+                return
+            eff_m, eff_c, eff_a = self._get_effective_date_flags()
+            self._save_preset_to_db(
+                pname,
+                b_str,
+                a_str,
+                preserve_dates=bool(self.preserve_dates_var.get() and (eff_m or eff_c or eff_a)),
+                preserve_mtime=eff_m,
+                preserve_ctime=eff_c,
+                preserve_atime=eff_a,
+            )
+            refresh_list()
+
+        def load_selected():
+            sel = lb.curselection()
+            if not sel or sel[0] >= len(preset_cache):
+                ModernDialog.show_warning(dlg, "確認", "読み込むプリセットを選択してください。")
+                return
+            self._apply_preset_record(preset_cache[sel[0]])
+            dlg.destroy()
+
+        def delete_selected():
+            sel = lb.curselection()
+            if not sel or sel[0] >= len(preset_cache):
+                return
+            pname = preset_cache[sel[0]]["name"]
+            if ModernDialog.ask_yes_no(
+                dlg,
+                "プリセット削除",
+                f"プリセット「{pname}」を削除しますか？",
+                confirm_text="削除",
+                cancel_text="キャンセル",
+            ):
+                self._delete_preset_from_db(pname)
+                name_var.set("")
+                refresh_list()
+
+        RoundedButton(
+            save_row,
+            text="現在内容を保存",
+            command=save_current,
+            bg_outer=self.BG_CARD,
+            variant="primary",
+            width=104,
+            height=28,
+            radius=7,
+            font=("Meiryo UI", 8, "bold"),
+        ).pack(side=tk.LEFT)
+
+        refresh_list()
+
+        btn_row = tk.Frame(frame, bg=self.BG_CARD)
+        btn_row.pack(fill=tk.X)
+
+        RoundedButton(
+            btn_row,
+            text="削除",
+            command=delete_selected,
+            bg_outer=self.BG_CARD,
+            variant="secondary",
+            width=72,
+            height=28,
+            radius=7,
+        ).pack(side=tk.LEFT)
+
+        RoundedButton(
+            btn_row,
+            text="閉じる",
+            command=dlg.destroy,
+            bg_outer=self.BG_CARD,
+            variant="secondary",
+            width=76,
+            height=28,
+            radius=7,
+        ).pack(side=tk.RIGHT)
+
+        RoundedButton(
+            btn_row,
+            text="反映して閉じる",
+            command=load_selected,
+            bg_outer=self.BG_CARD,
+            variant="success",
+            width=106,
+            height=28,
+            radius=7,
+            font=("Meiryo UI", 9, "bold"),
+        ).pack(side=tk.RIGHT, padx=(0, 6))
+
+        dlg.update_idletasks()
+        px = self.root.winfo_rootx() + (self.root.winfo_width() - dlg.winfo_width()) // 2
+        py = self.root.winfo_rooty() + (self.root.winfo_height() - dlg.winfo_height()) // 2
+        dlg.geometry(f"+{max(20, px)}+{max(20, py)}")
+
+    def _describe_query_diff_notes(self, search_str: str, replace_str: str) -> list[str]:
+        notes: list[str] = []
+        if search_str != replace_str:
+            if search_str.strip() == replace_str.strip():
+                notes.append("前後の空白・改行のみが異なります。")
+            has_half_sp = (" " in search_str) or (" " in replace_str)
+            has_full_sp = ("\u3000" in search_str) or ("\u3000" in replace_str)
+            if has_half_sp and has_full_sp:
+                notes.append("半角スペースと全角スペースが混在しています。")
+            if ("\r\n" in search_str) != ("\r\n" in replace_str):
+                notes.append("検索語と置換語で改行コードが異なります。")
+        for ch in search_str + replace_str:
+            if is_graphical_special_char(ch) is not None:
+                notes.append("絵文字または特殊文字が含まれています。")
+                break
+        return notes
+
+    def open_replace_preview_dialog(self, proceed_to_replace: bool = False):
+        if self.is_running:
+            return
+        targets = [
+            (item_id, info)
+            for item_id, info in self.item_data.items()
+            if info["checked"] and os.path.isfile(info["full_path"])
+        ]
+        if not targets:
+            ModernDialog.show_warning(
+                self.root, "確認", "プレビュー対象のファイルがチェックされていません。"
+            )
+            return
+
+        search_str = self.before_text.get("1.0", "end-1c")
+        replace_str = self.after_text.get("1.0", "end-1c")
+        if not search_str:
+            ModernDialog.show_warning(self.root, "確認", "「検索するテキスト」を入力してください。")
+            return
+
+        norm_search = search_str.replace("\r\n", "\n").replace("\r", "\n")
+        norm_replace = replace_str.replace("\r\n", "\n").replace("\r", "\n")
+        enc_option = self.encoding_var.get()
+
+        segments: list[tuple[str, str | None]] = []
+        preview_files = 0
+        preview_hits = 0
+
+        for _, info in targets:
+            full_path = info["full_path"]
+            content, _ = self._read_file_with_encoding(full_path, enc_option)
+            if content is None:
+                content, _ = self._read_file_with_encoding(full_path, "自動判別")
+            if content is None:
+                continue
+
+            original_nl = self._detect_original_newline(content)
+            norm_content = content.replace("\r\n", "\n").replace("\r", "\n")
+            cnt = norm_content.count(norm_search)
+            if cnt <= 0:
+                continue
+
+            replaced_norm = norm_content.replace(norm_search, norm_replace)
+            final_content = self._apply_target_newline(replaced_norm, original_nl)
+            if final_content == content:
+                continue
+
+            preview_files += 1
+            preview_hits += cnt
+            segments.append(
+                (f"■ {os.path.basename(full_path)}  ({cnt} 箇所)  [{full_path}]\n", "prev_header")
+            )
+
+            orig_lines = norm_content.splitlines()
+            new_lines = replaced_norm.splitlines()
+            max_l = max(len(orig_lines), len(new_lines))
+            shown_diff = 0
+            for idx in range(max_l):
+                o_l = orig_lines[idx] if idx < len(orig_lines) else ""
+                n_l = new_lines[idx] if idx < len(new_lines) else ""
+                if o_l != n_l:
+                    segments.append((f"  L{idx + 1} - : {o_l}\n", "prev_del"))
+                    segments.append((f"  L{idx + 1} + : {n_l}\n", "prev_add"))
+                    shown_diff += 1
+                    if shown_diff >= 6:
+                        segments.append(("  ...（以降の差分行は省略）\n", "prev_muted"))
+                        break
+            segments.append(("\n", None))
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title("置換前プレビュー")
+        dlg.geometry("760x520")
+        dlg.configure(bg=self.BG_CARD)
+        dlg.transient(self.root)
+        dlg.grab_set()
+        apply_titlebar_color(dlg, self.BG_CARD)
+
+        frame = tk.Frame(dlg, bg=self.BG_CARD, padx=16, pady=14)
+        frame.pack(fill=tk.BOTH, expand=True)
+
+        lang_label = self.active_syntax_specs.get(self.syntax_language, {}).get(
+            "label", self.syntax_language.upper()
+        )
+        summary_text = (
+            f"変更予定: {preview_files} ファイル / 合計 {preview_hits} 箇所"
+            + ("  ※ 置換後は空文字（削除）です" if replace_str == "" else "")
+            + (f"  [ハイライト: {lang_label}]" if self.syntax_highlight_enabled else "")
+        )
+        tk.Label(
+            frame,
+            text=summary_text,
+            bg=self.BG_CARD,
+            fg=self.TEXT_MAIN,
+            font=("Meiryo UI", 9, "bold"),
+        ).pack(anchor="w", pady=(0, 3))
+
+        diff_notes = self._describe_query_diff_notes(search_str, replace_str)
+        if diff_notes:
+            tk.Label(
+                frame,
+                text="差分チェック: " + " / ".join(diff_notes),
+                bg=self.BG_CARD,
+                fg="#b45309",
+                font=("Meiryo UI", 8),
+            ).pack(anchor="w", pady=(0, 4))
+
+        legend_row = tk.Frame(frame, bg=self.BG_CARD)
+        legend_row.pack(fill=tk.X, pady=(0, 6))
+        tk.Label(
+            legend_row,
+            text="■ 置換前（削除/対象）",
+            bg="#fee2e2",
+            fg="#b91c1c",
+            font=("Meiryo UI", 8, "bold"),
+            padx=6,
+            pady=1,
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        tk.Label(
+            legend_row,
+            text="■ 置換後（追加/変更）",
+            bg="#dcfce7",
+            fg="#15803d",
+            font=("Meiryo UI", 8, "bold"),
+            padx=6,
+            pady=1,
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        if self.special_glyph_enabled:
+            tk.Label(
+                legend_row,
+                text="■ 絵文字・特殊文字強調",
+                bg="#fef3c7",
+                fg="#b45309",
+                font=("Meiryo UI", 8, "bold"),
+                padx=6,
+                pady=1,
+            ).pack(side=tk.LEFT)
+
+        txt_wrap = RoundedField(
+            frame,
+            bg_outer=self.BG_CARD,
+            bg_field=self.BG_SURFACE,
+            radius=8,
+            height=None,
+            pad_x=2,
+            pad_y=2,
+        )
+        txt_wrap.pack(fill=tk.BOTH, expand=True, pady=(0, 12))
+        txt, _, _ = self._create_scrolled_text(txt_wrap.inner, self.BG_SURFACE)
+
+        txt.tag_configure(
+            "prev_header",
+            foreground="#1e293b",
+            font=("Meiryo UI", self.editor_font_size, "bold"),
+        )
+        txt.tag_configure("prev_del", background="#fee2e2", foreground="#991b1b")
+        txt.tag_configure("prev_add", background="#dcfce7", foreground="#166534")
+        txt.tag_configure("prev_muted", foreground="#64748b")
+
+        if segments:
+            for seg_text, seg_tag in segments:
+                start_pos = txt.index("end-1c")
+                txt.insert("end-1c", seg_text)
+                end_pos = txt.index("end-1c")
+                if seg_tag:
+                    txt.tag_add(seg_tag, start_pos, end_pos)
+        else:
+            txt.insert("1.0", "置換対象の変更箇所はありません。")
+
+        self._apply_syntax_highlight_to_text(txt)
+        self._apply_graphical_glyphs_to_text(txt)
+        txt.tag_raise("prev_del")
+        txt.tag_raise("prev_add")
+        if self.special_glyph_enabled:
+            txt.tag_raise("gfx_emoji")
+            txt.tag_raise("gfx_ext_glyph")
+        txt.config(state=tk.DISABLED)
+
+        btn_row = tk.Frame(frame, bg=self.BG_CARD)
+        btn_row.pack(fill=tk.X)
+
+        RoundedButton(
+            btn_row,
+            text="閉じる",
+            command=dlg.destroy,
+            bg_outer=self.BG_CARD,
+            variant="secondary",
+            width=84,
+            height=30,
+            radius=8,
+        ).pack(side=tk.RIGHT)
+
+        def exec_from_preview():
+            dlg.destroy()
+            self._execute_replace_worker(targets, search_str, replace_str)
+
+        if proceed_to_replace or preview_files > 0:
+            RoundedButton(
+                btn_row,
+                text="この内容で置換実行",
+                command=exec_from_preview,
+                bg_outer=self.BG_CARD,
+                variant="success",
+                width=136,
+                height=30,
+                radius=8,
+                font=("Meiryo UI", 9, "bold"),
+            ).pack(side=tk.RIGHT, padx=(0, 8))
+
+        dlg.update_idletasks()
+        px = self.root.winfo_rootx() + (self.root.winfo_width() - dlg.winfo_width()) // 2
+        py = self.root.winfo_rooty() + (self.root.winfo_height() - dlg.winfo_height()) // 2
+        dlg.geometry(f"+{max(20, px)}+{max(20, py)}")
+
+    def _get_backup_root_dir(self) -> str:
+        raw = "" if is_temp_path(self.backup_dir_path) else self.backup_dir_path.strip()
+        if raw:
+            if not os.path.isabs(raw):
+                return os.path.normpath(os.path.join(self.app_base_dir, raw))
+            return os.path.normpath(raw)
+        return os.path.normpath(os.path.join(self.app_base_dir, "backups"))
+
+    def _is_backup_managed_folder_name(self, folder_name: str) -> bool:
+        return folder_name.startswith(_BACKUP_FOLDER_PREFIX)
+
+    def _prune_old_backups(self, backup_root: str):
+        if self.backup_max_gens <= 0 or not os.path.isdir(backup_root):
+            return
+        try:
+            managed_dirs: list[str] = []
+            for d in os.listdir(backup_root):
+                if not self._is_backup_managed_folder_name(d):
+                    continue
+                full_d = os.path.join(backup_root, d)
+                if os.path.isdir(full_d):
+                    managed_dirs.append(full_d)
+
+            managed_dirs.sort(
+                key=lambda p: (os.path.getmtime(p), os.path.basename(p)), reverse=True
+            )
+            for old_dir in managed_dirs[self.backup_max_gens :]:
+                shutil.rmtree(old_dir, ignore_errors=True)
+        except OSError:
+            pass
+
+    def _compute_backup_relative_path(self, full_path: str, base_root: str | None = None) -> str:
+        abs_file = os.path.abspath(full_path)
+        search_root_raw = base_root or self.dir_var.get().strip()
+        if search_root_raw:
+            try:
+                abs_search_root = os.path.abspath(os.path.normpath(search_root_raw))
+                common = os.path.commonpath([abs_search_root, abs_file])
+                if os.path.normcase(common) == os.path.normcase(abs_search_root):
+                    rel = os.path.relpath(abs_file, abs_search_root)
+                    if rel and rel != "." and not rel.startswith(".."):
+                        return rel
+            except ValueError:
+                pass
+
+        drive, tail = os.path.splitdrive(abs_file)
+        safe_drive = f"drive_{drive[0]}" if drive else ""
+        clean_tail = tail.lstrip("/\\")
+        return os.path.join(safe_drive, clean_tail) if safe_drive else clean_tail
+
+    def _create_backup_if_enabled(
+        self, full_path: str, run_folder_name: str, base_root: str | None = None
+    ):
+        if not self.backup_enabled:
+            return
+        base_backup = self._get_backup_root_dir()
+        dest_root = os.path.join(base_backup, run_folder_name)
+        rel_path = self._compute_backup_relative_path(full_path, base_root=base_root)
+        dest_path = os.path.join(dest_root, rel_path)
+        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+        shutil.copy2(full_path, dest_path)
+
+    def _write_backup_metadata(
+        self,
+        run_folder_name: str,
+        search_root: str,
+        search_str: str,
+        replace_str: str,
+        backed_up_records: list[dict],
+        stopped: bool,
+        memo: str = "",
+    ):
+        if not self.backup_enabled or not backed_up_records:
+            return
+        base_backup = self._get_backup_root_dir()
+        dest_root = os.path.join(base_backup, run_folder_name)
+        os.makedirs(dest_root, exist_ok=True)
+        info_path = os.path.join(dest_root, "backup_info.txt")
+
+        eff_m, eff_c, eff_a = self._get_effective_date_flags()
+        now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        lines = [
+            "=== MultiTextReplacer バックアップ処理情報 ===",
+            f"バックアップフォルダ: {run_folder_name}",
+            f"作成日時: {now_str}",
+            f"メモ: {memo.strip() or '(なし)'}",
+            f"処理状態: {'中断あり' if stopped else '完了'}",
+            f"検索対象フォルダ: {search_root or '(未指定)'}",
+            f"バックアップ保存先: {base_backup}",
+            f"ファイル名フィルタ: {self.filter_var.get()}",
+            f"除外パターン: {self.exclude_var.get()}",
+            f"読み込み文字コード: {self.encoding_var.get()}",
+            f"保存時の改行コード: {self.newline_var.get()}",
+            f"{self._get_date_mode_summary()} (更新日時: {'有効' if eff_m else '無効'}, 作成日時: {'有効' if eff_c else '無効'}, アクセス日時: {'有効' if eff_a else '無効'})",
+            f"バックアップ済みファイル数: {len(backed_up_records)} 件",
+            "",
+            "--- [検索するテキスト] ---",
+            search_str,
+            "",
+            "--- [置き換えるテキスト] ---",
+            replace_str,
+            "",
+            "--- [バックアップファイル一覧（相対パス / 元パス / 置換個数）] ---",
+        ]
+        for rec in backed_up_records:
+            lines.append(
+                f"  - {rec['rel_path']}  <=  {rec['full_path']}  ({rec['count']} 箇所)"
+            )
+
+        with open(info_path, "w", encoding="utf-8-sig", newline="\r\n") as f:
+            f.write("\n".join(lines) + "\n")
+
+    def _parse_backup_info(self, info_path: str) -> dict:
+        parsed = {
+            "created_at": "",
+            "memo": "",
+            "search_root": "",
+            "count_text": "",
+            "entries": [],
+        }
+        if not os.path.isfile(info_path):
+            return parsed
+        try:
+            with open(info_path, "r", encoding="utf-8-sig") as f:
+                text = f.read()
+        except OSError:
+            return parsed
+
+        for line in text.splitlines():
+            if line.startswith("作成日時:"):
+                parsed["created_at"] = line.split(":", 1)[1].strip()
+            elif line.startswith("メモ:"):
+                val = line.split(":", 1)[1].strip()
+                if val and val != "(なし)":
+                    parsed["memo"] = val
+            elif line.startswith("検索対象フォルダ:"):
+                val = line.split(":", 1)[1].strip()
+                if val and val != "(未指定)":
+                    parsed["search_root"] = val
+            elif line.startswith("バックアップ済みファイル数:"):
+                parsed["count_text"] = line.split(":", 1)[1].strip()
+            elif "<=" in line and line.strip().startswith("- "):
+                body = line.strip()[2:]
+                left_part, right_part = body.split("<=", 1)
+                rel_p = left_part.strip()
+                orig_p = right_part.rsplit("(", 1)[0].strip()
+                if rel_p and orig_p:
+                    parsed["entries"].append((rel_p, orig_p))
+        return parsed
+
+    def _collect_backup_restore_entries(self, bk_dir: str) -> list[tuple[str, str]]:
+        info = self._parse_backup_info(os.path.join(bk_dir, "backup_info.txt"))
+        pairs: list[tuple[str, str]] = []
+        seen_src: set[str] = set()
+
+        for rel_p, orig_p in info["entries"]:
+            src_file = os.path.join(bk_dir, os.path.normpath(rel_p))
+            if os.path.isfile(src_file):
+                pairs.append((src_file, os.path.normpath(orig_p)))
+                seen_src.add(os.path.normcase(os.path.abspath(src_file)))
+
+        search_root = info["search_root"] or self.dir_var.get().strip()
+        for r_path, _, f_names in os.walk(bk_dir):
+            for fn in f_names:
+                if os.path.normcase(os.path.join(r_path, fn)) == os.path.normcase(
+                    os.path.join(bk_dir, "backup_info.txt")
+                ):
+                    continue
+                src_file = os.path.join(r_path, fn)
+                norm_src = os.path.normcase(os.path.abspath(src_file))
+                if norm_src in seen_src:
+                    continue
+                rel = os.path.relpath(src_file, bk_dir)
+                if search_root:
+                    dest_guess = os.path.join(os.path.normpath(search_root), rel)
+                    pairs.append((src_file, os.path.normpath(dest_guess)))
+        return pairs
+
+    def open_backup_restore_dialog(self):
+        if self.is_running:
+            ModernDialog.show_warning(
+                self.root, "確認", "処理の実行中は復元を実行できません。"
+            )
+            return
+
+        base_backup = self._get_backup_root_dir()
+        if not os.path.isdir(base_backup):
+            ModernDialog.show_info(
+                self.root, "バックアップなし", f"バックアップフォルダが見つかりません:\n{base_backup}"
+            )
+            return
+
+        generations: list[str] = []
+        for d in os.listdir(base_backup):
+            if self._is_backup_managed_folder_name(d):
+                full_d = os.path.join(base_backup, d)
+                if os.path.isdir(full_d):
+                    generations.append(full_d)
+        generations.sort(key=lambda p: (os.path.getmtime(p), os.path.basename(p)), reverse=True)
+
+        if not generations:
+            ModernDialog.show_info(
+                self.root,
+                "バックアップなし",
+                f"復元可能なバックアップ（{_BACKUP_FOLDER_PREFIX}*）がありません。",
+            )
+            return
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title("バックアップから復元")
+        dlg.geometry("720x500")
+        dlg.configure(bg=self.BG_CARD)
+        dlg.transient(self.root)
+        dlg.grab_set()
+        apply_titlebar_color(dlg, self.BG_CARD)
+
+        frame = tk.Frame(dlg, bg=self.BG_CARD, padx=18, pady=14)
+        frame.pack(fill=tk.BOTH, expand=True)
+
+        tk.Label(
+            frame,
+            text=f"復元するバックアップ世代を選択（保存先: {base_backup}）",
+            bg=self.BG_CARD,
+            fg=self.TEXT_MAIN,
+            font=("Meiryo UI", 9, "bold"),
+        ).pack(anchor="w", pady=(0, 6))
+
+        lb = tk.Listbox(
+            frame,
+            font=("Meiryo UI", 9),
+            bg=self.BG_SURFACE,
+            fg=self.TEXT_MAIN,
+            selectbackground="#eff6ff",
+            selectforeground=self.ACCENT_BLUE,
+            relief=tk.SOLID,
+            bd=1,
+            height=5,
+        )
+        lb.pack(fill=tk.X, pady=(0, 8))
+
+        for g_path in generations:
+            g_name = os.path.basename(g_path)
+            meta = self._parse_backup_info(os.path.join(g_path, "backup_info.txt"))
+            dt_str = meta["created_at"] or datetime.datetime.fromtimestamp(
+                os.path.getmtime(g_path)
+            ).strftime("%Y-%m-%d %H:%M:%S")
+            cnt_str = meta["count_text"] or "件数不明"
+            memo_part = f"   |   メモ: {meta['memo']}" if meta["memo"] else ""
+            lb.insert(tk.END, f"{g_name}   |   {dt_str}   |   {cnt_str}{memo_part}")
+
+        tk.Label(
+            frame,
+            text="復元するファイルを選択（複数選択可・未選択の場合は世代内すべて対象）",
+            bg=self.BG_CARD,
+            fg=self.TEXT_SUB,
+            font=("Meiryo UI", 8),
+        ).pack(anchor="w", pady=(0, 2))
+
+        file_lb = tk.Listbox(
+            frame,
+            font=("Consolas", 9),
+            bg=self.BG_SURFACE,
+            fg=self.TEXT_MAIN,
+            selectbackground="#eff6ff",
+            selectforeground=self.ACCENT_BLUE,
+            selectmode=tk.EXTENDED,
+            relief=tk.SOLID,
+            bd=1,
+            height=7,
+        )
+        file_lb.pack(fill=tk.BOTH, expand=True, pady=(0, 12))
+
+        current_pairs: list[tuple[str, str]] = []
+
+        def refresh_detail(_e=None):
+            nonlocal current_pairs
+            file_lb.delete(0, tk.END)
+            current_pairs = []
+            sel = lb.curselection()
+            if not sel or sel[0] >= len(generations):
+                return
+            g_path = generations[sel[0]]
+            current_pairs = self._collect_backup_restore_entries(g_path)
+            for _, dest_p in current_pairs:
+                file_lb.insert(tk.END, dest_p)
+            if current_pairs:
+                file_lb.selection_set(0, tk.END)
+
+        lb.bind("<<ListboxSelect>>", refresh_detail)
+        lb.selection_set(0)
+        refresh_detail()
+
+        def do_restore():
+            sel = lb.curselection()
+            if not sel or sel[0] >= len(generations):
+                ModernDialog.show_warning(dlg, "確認", "復元するバックアップ世代を選択してください。")
+                return
+            g_path = generations[sel[0]]
+            picked_indices = list(file_lb.curselection())
+            if picked_indices:
+                pairs = [current_pairs[i] for i in picked_indices if 0 <= i < len(current_pairs)]
+            else:
+                pairs = list(current_pairs)
+
+            if not pairs:
+                ModernDialog.show_warning(
+                    dlg, "確認", "このバックアップ世代から復元できるファイルが見つかりません。"
+                )
+                return
+
+            if not ModernDialog.ask_yes_no(
+                dlg,
+                "復元の実行確認",
+                f"バックアップ世代「{os.path.basename(g_path)}」から\n"
+                f"{len(pairs)} 件のファイルを元の場所へ上書き復元しますか？",
+                confirm_text="復元実行",
+                cancel_text="キャンセル",
+                variant="primary",
+            ):
+                return
+
+            restored_cnt = 0
+            failed_list: list[str] = []
+            for src_file, dest_file in pairs:
+                try:
+                    os.makedirs(os.path.dirname(dest_file), exist_ok=True)
+                    shutil.copy2(src_file, dest_file)
+                    restored_cnt += 1
+                except OSError as exc:
+                    failed_list.append(f"{dest_file}: {exc}")
+
+            dlg.destroy()
+            if failed_list:
+                ModernDialog.show_warning(
+                    self.root,
+                    "復元完了（一部エラー）",
+                    f"復元完了: {restored_cnt} 件 / 失敗: {len(failed_list)} 件\n\n"
+                    + "\n".join(failed_list[:8]),
+                )
+            else:
+                ModernDialog.show_success(
+                    self.root,
+                    "復元完了",
+                    f"バックアップから {restored_cnt} 件のファイルを元の場所へ復元しました。",
+                )
+
+        btn_row = tk.Frame(frame, bg=self.BG_CARD)
+        btn_row.pack(fill=tk.X)
+
+        RoundedButton(
+            btn_row,
+            text="閉じる",
+            command=dlg.destroy,
+            bg_outer=self.BG_CARD,
+            variant="secondary",
+            width=80,
+            height=28,
+            radius=7,
+        ).pack(side=tk.RIGHT)
+
+        RoundedButton(
+            btn_row,
+            text="選択ファイルを復元",
+            command=do_restore,
+            bg_outer=self.BG_CARD,
+            variant="primary",
+            width=136,
+            height=28,
+            radius=7,
+            font=("Meiryo UI", 9, "bold"),
+        ).pack(side=tk.RIGHT, padx=(0, 6))
+
+        dlg.update_idletasks()
+        px = self.root.winfo_rootx() + (self.root.winfo_width() - dlg.winfo_width()) // 2
+        py = self.root.winfo_rooty() + (self.root.winfo_height() - dlg.winfo_height()) // 2
+        dlg.geometry(f"+{max(20, px)}+{max(20, py)}")
+
+    def open_backup_folder(self):
+        base_backup = self._get_backup_root_dir()
+        try:
+            os.makedirs(base_backup, exist_ok=True)
+            if hasattr(os, "startfile"):
+                os.startfile(base_backup)
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", base_backup])
+            else:
+                subprocess.Popen(["xdg-open", base_backup])
+        except Exception as exc:
+            ModernDialog.show_error(
+                self.root, "エラー", f"バックアップフォルダを開けませんでした:\n{exc}"
+            )
+
+    def new_process(self):
+        if self.is_running:
+            ModernDialog.show_warning(
+                self.root, "確認", "処理の実行中は新規作業に切り替えられません。"
+            )
+            return
+
+        has_input = bool(
+            self.dir_var.get().strip()
+            or self.before_text.get("1.0", "end-1c")
+            or self.after_text.get("1.0", "end-1c")
+            or self.tree.get_children()
+        )
+        if has_input:
+            if not ModernDialog.ask_yes_no(
+                self.root,
+                "新規作業の確認",
+                "現在の検索条件・文字列・抽出ファイル一覧をすべてクリアして、新しい作業を開始しますか？",
+                confirm_text="クリアする",
+                cancel_text="キャンセル",
+            ):
+                return
+
+        self.dir_var.set("")
+        self.before_text.delete("1.0", tk.END)
+        self.after_text.delete("1.0", tk.END)
+        self.clear_file_list()
+        self._save_all_ui_state_now()
+        self._refresh_undo_redo_buttons()
+        self._apply_text_decorations_all()
+        self.status_msg_var.set("新規作業用に項目をクリアしました")
+
+    def save_log(self):
+        filepath = filedialog.asksaveasfilename(
+            title="作業ログを書き出す",
+            defaultextension=".txt",
+            filetypes=[
+                ("テキストファイル (*.txt)", "*.txt"),
+                ("CSVファイル (*.csv)", "*.csv"),
+                ("すべてのファイル (*.*)", "*.*"),
+            ],
+        )
+        if not filepath:
+            return
+
+        search_str = self.before_text.get("1.0", "end-1c")
+        replace_str = self.after_text.get("1.0", "end-1c")
+        now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        try:
+            if filepath.lower().endswith(".csv"):
+                with open(filepath, "w", encoding="utf-8-sig", newline="") as f:
+                    writer = csv.writer(f)
+                    writer.writerow(["出力日時", now_str])
+                    writer.writerow(["対象フォルダ", self.dir_var.get()])
+                    writer.writerow(["ファイル名フィルタ", self.filter_var.get()])
+                    writer.writerow(["除外パターン", self.exclude_var.get()])
+                    writer.writerow(["日付保持設定", self._get_date_mode_summary()])
+                    writer.writerow(["検索するテキスト", search_str])
+                    writer.writerow(["置き換えるテキスト", replace_str])
+                    writer.writerow([])
+                    writer.writerow(
+                        ["対象", "状態", "ファイル名", "パス", "個数", "文字コード", "改行コード"]
+                    )
+                    for item_id in self.tree.get_children():
+                        checked_mark = "対象" if self.item_data[item_id]["checked"] else "除外"
+                        vals = self.tree.item(item_id, "values")
+                        writer.writerow([checked_mark, *vals])
+            else:
+                with open(filepath, "w", encoding="utf-8-sig", newline="\r\n") as f:
+                    f.write("=== MultiTextReplacer 作業ログ ===\n")
+                    f.write(f"出力日時: {now_str}\n")
+                    f.write(f"対象フォルダ: {self.dir_var.get()}\n")
+                    f.write(f"サブフォルダ検索: {'有効' if self.sub_var.get() else '無効'}\n")
+                    f.write(f"ファイル名フィルタ: {self.filter_var.get()}\n")
+                    f.write(f"除外パターン: {self.exclude_var.get()}\n")
+                    f.write(f"読み込み文字コード: {self.encoding_var.get()}\n")
+                    f.write(f"保存時の改行コード: {self.newline_var.get()}\n")
+                    f.write(f"{self._get_date_mode_summary()}\n\n")
+
+                    f.write("--- [検索するテキスト] ---\n")
+                    f.write(search_str + "\n\n")
+
+                    f.write("--- [置き換えるテキスト] ---\n")
+                    f.write(replace_str + "\n\n")
+
+                    f.write(
+                        f"--- [抽出ファイル一覧 ({len(self.tree.get_children())}件)] ---\n"
+                    )
+                    f.write("対象\t状態\tファイル名\tパス\t個数\t文字コード\t改行コード\n")
+                    for item_id in self.tree.get_children():
+                        checked_mark = "[x]" if self.item_data[item_id]["checked"] else "[ ]"
+                        vals = self.tree.item(item_id, "values")
+                        f.write(
+                            f"{checked_mark}\t{vals[0]}\t{vals[1]}\t{vals[2]}\t{vals[3]}\t{vals[4]}\t{vals[5]}\n"
+                        )
+
+            self.status_msg_var.set(f"作業ログを保存しました: {filepath}")
+            ModernDialog.show_success(
+                self.root, "ログ保存完了", f"作業ログファイルを保存しました。\n\n保存先:\n{filepath}"
+            )
+        except OSError as exc:
+            ModernDialog.show_error(
+                self.root, "保存エラー", f"ログファイルの保存に失敗しました:\n{exc}"
+            )
+
+    def open_exec_option_dialog(self):
+        dlg = tk.Toplevel(self.root)
+        dlg.title("設定 - MultiTextReplacer")
+        dlg.geometry("640x890")
+        dlg.resizable(True, True)
+        dlg.minsize(560, 540)
+        dlg.configure(bg=self.BG_CARD)
+        dlg.transient(self.root)
+        dlg.grab_set()
+        apply_titlebar_color(dlg, self.BG_CARD)
+
+        font_norm = ("Meiryo UI", 9)
+        font_note = ("Meiryo UI", 8)
+
+        dlg_save_texts_var = tk.BooleanVar(value=self.auto_save_texts_var.get())
+        dlg_save_layout_var = tk.BooleanVar(value=self.auto_save_layout_var.get())
+        dlg_hist_limit_var = tk.StringVar(value=str(self.history_limit))
+        dlg_storage_fmt_var = tk.StringVar(
+            value=self._storage_label_for_format(self.storage_format)
+        )
+        dlg_custom_path_var = tk.StringVar(value=self.custom_storage_path)
+
+        init_dates_on = bool(
+            self.preserve_dates_var.get()
+            and (
+                self.preserve_mtime_var.get()
+                or self.preserve_ctime_var.get()
+                or self.preserve_atime_var.get()
+            )
+        )
+        dlg_all_dates_var = tk.BooleanVar(value=init_dates_on)
+        dlg_mtime_var = tk.BooleanVar(value=self.preserve_mtime_var.get() if init_dates_on else False)
+        dlg_ctime_var = tk.BooleanVar(value=self.preserve_ctime_var.get() if init_dates_on else False)
+        dlg_atime_var = tk.BooleanVar(value=self.preserve_atime_var.get() if init_dates_on else False)
+
+        dlg_preview_var = tk.BooleanVar(value=self.preview_before_replace)
+        dlg_confirm_search_var = tk.BooleanVar(value=self.confirm_search)
+        dlg_confirm_replace_var = tk.BooleanVar(value=self.confirm_replace)
+        dlg_sync_scroll_var = tk.BooleanVar(value=self.sync_text_scroll)
+        dlg_zero_mode_var = tk.StringVar(value=self.zero_row_mode)
+
+        lang_keys = list(self.active_syntax_specs.keys())
+        dlg_syntax_enabled_var = tk.BooleanVar(value=self.syntax_highlight_enabled)
+        dlg_syntax_lang_var = tk.StringVar(
+            value=(
+                self.syntax_language
+                if self.syntax_language in lang_keys
+                else (lang_keys[0] if lang_keys else self.DEFAULT_SYNTAX_LANG)
+            )
+        )
+        dlg_syntax_ext_var = tk.StringVar(value=self.syntax_ext_file_path)
+        dlg_special_glyph_var = tk.BooleanVar(value=self.special_glyph_enabled)
+        dlg_font_size_var = tk.StringVar(value=str(self.editor_font_size))
+
+        dlg_backup_var = tk.BooleanVar(value=self.backup_enabled)
+        dlg_backup_dir_var = tk.StringVar(value=self.backup_dir_path)
+        dlg_backup_gens_var = tk.StringVar(value=str(self.backup_max_gens))
+
+        enabled_var = tk.BooleanVar(value=self.exec_option_enabled)
+        exe_var = tk.StringVar(value=self.exec_program_path)
+        args_var = tk.StringVar(value=self.exec_extra_args)
+        preview_var = tk.StringVar()
+
+        bottom_bar = tk.Frame(dlg, bg=self.BG_CARD, padx=18, pady=10)
+        bottom_bar.pack(side=tk.BOTTOM, fill=tk.X)
+        tk.Frame(dlg, height=1, bg=self.BORDER_SOFT).pack(side=tk.BOTTOM, fill=tk.X)
+
+        scroll_canvas = tk.Canvas(dlg, bg=self.BG_CARD, highlightthickness=0, bd=0)
+        v_scroll = ModernScrollbar(
+            dlg,
+            orient=tk.VERTICAL,
+            command=scroll_canvas.yview,
+            bg_track=self.BG_CARD,
+            thickness=10,
+        )
+        scroll_canvas.configure(yscrollcommand=v_scroll.set)
+        v_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        scroll_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        frame = tk.Frame(scroll_canvas, bg=self.BG_CARD, padx=18, pady=12)
+        win_id = scroll_canvas.create_window(0, 0, window=frame, anchor="nw")
+
+        def _on_frame_cfg(_e):
+            if scroll_canvas.winfo_exists():
+                scroll_canvas.configure(scrollregion=scroll_canvas.bbox("all"))
+
+        def _on_canvas_cfg(e):
+            if scroll_canvas.winfo_exists():
+                scroll_canvas.itemconfigure(win_id, width=max(1, e.width))
+
+        frame.bind("<Configure>", _on_frame_cfg)
+        scroll_canvas.bind("<Configure>", _on_canvas_cfg)
+
+        def _on_wheel(e):
+            if not dlg.winfo_exists() or not scroll_canvas.winfo_exists():
+                return
+            try:
+                x_root, y_root = dlg.winfo_pointerxy()
+                dx1, dy1 = dlg.winfo_rootx(), dlg.winfo_rooty()
+                dx2, dy2 = dx1 + dlg.winfo_width(), dy1 + dlg.winfo_height()
+                if dx1 <= x_root <= dx2 and dy1 <= y_root <= dy2:
+                    scroll_canvas.yview_scroll(int(-1 * (e.delta / 120)), "units")
+            except tk.TclError:
+                pass
+
+        scroll_canvas.bind_all("<MouseWheel>", _on_wheel, add="+")
+        dlg.bind(
+            "<Destroy>",
+            lambda _e: (
+                scroll_canvas.unbind_all("<MouseWheel>")
+                if scroll_canvas.winfo_exists()
+                else None
+            ),
+            add="+",
+        )
+
+        def update_preview(*_):
+            if not enabled_var.get() or not exe_var.get().strip():
+                preview_var.set("(既定の関連付けアプリケーションで開きます)")
+            else:
+                exe_part = f'"{exe_var.get().strip()}"'
+                arg_part = f" {args_var.get().strip()}" if args_var.get().strip() else ""
+                preview_var.set(f'{exe_part}{arg_part} "<対象ファイルパス>"')
+
+        def is_auto_save_active() -> bool:
+            return bool(dlg_save_texts_var.get() or dlg_save_layout_var.get())
+
+        def browse_storage_file():
+            if not is_auto_save_active():
+                return
+            fmt_now = self._normalize_storage_format(dlg_storage_fmt_var.get())
+            ext = "json" if fmt_now == "json" else "db"
+            desc = "JSONファイル (*.json)" if ext == "json" else "SQLiteデータベース (*.db)"
+            selected = filedialog.asksaveasfilename(
+                parent=dlg,
+                title="設定ファイルの保存先を選択",
+                initialdir=self.default_settings_dir,
+                initialfile=f"{_CONFIG_BASENAME}.{ext}",
+                defaultextension=f".{ext}",
+                filetypes=[(desc, f"*.{ext}"), ("すべてのファイル (*.*)", "*.*")],
+            )
+            if selected:
+                dlg_custom_path_var.set(os.path.normpath(selected))
+
+        def browse_syntax_ext():
+            if not dlg_syntax_enabled_var.get():
+                return
+            selected = filedialog.askopenfilename(
+                parent=dlg,
+                title="外部シンタックス定義ファイルを選択",
+                initialdir=self.default_settings_dir,
+                filetypes=[("JSONファイル (*.json)", "*.json"), ("すべてのファイル (*.*)", "*.*")],
+            )
+            if selected:
+                dlg_syntax_ext_var.set(os.path.normpath(selected))
+                merged, err = load_merged_syntax_specs(dlg_syntax_ext_var.get())
+                if err:
+                    ModernDialog.show_warning(dlg, "定義読み込み警告", err)
+                else:
+                    new_keys = list(merged.keys())
+                    lang_select.set_values(new_keys)
+                    if dlg_syntax_lang_var.get() not in new_keys and new_keys:
+                        dlg_syntax_lang_var.set(new_keys[0])
+
+        def browse_exe():
+            selected = filedialog.askopenfilename(
+                parent=dlg,
+                title="外部エディタ・実行ファイルを選択",
+                filetypes=[("実行ファイル (*.exe)", "*.exe"), ("すべてのファイル (*.*)", "*.*")],
+            )
+            if selected:
+                exe_var.set(os.path.normpath(selected))
+
+        def browse_backup_dir():
+            selected = filedialog.askdirectory(parent=dlg, title="バックアップ保存先フォルダを選択")
+            if selected:
+                dlg_backup_dir_var.set(os.path.normpath(selected))
+
+        tk.Label(
+            frame,
+            text="自動保存・設定ファイル保存先",
+            bg=self.BG_CARD,
+            fg=self.TEXT_MAIN,
+            font=("Meiryo UI", 9, "bold"),
+        ).pack(anchor="w", pady=(0, 3))
+
+        opt_sub_row = tk.Frame(frame, bg=self.BG_CARD)
+        lbl_fmt = tk.Label(
+            opt_sub_row, text="保存形式:", bg=self.BG_CARD, fg=self.TEXT_SUB, font=font_note
+        )
+        storage_fmt_select = ModernSelectBox(
+            opt_sub_row,
+            variable=dlg_storage_fmt_var,
+            values=self.STORAGE_FORMAT_OPTIONS,
+            bg_outer=self.BG_CARD,
+            bg_field=self.BG_SURFACE,
+            height=28,
+            font=font_norm,
+            enabled=is_auto_save_active(),
+        )
+        lbl_hist = tk.Label(
+            opt_sub_row, text="履歴保存件数:", bg=self.BG_CARD, fg=self.TEXT_SUB, font=font_note
+        )
+        hist_field = RoundedField(
+            opt_sub_row,
+            bg_outer=self.BG_CARD,
+            bg_field=self.BG_SURFACE,
+            radius=7,
+            height=28,
+            pad_x=6,
+            pad_y=2,
+        )
+        hist_entry = tk.Entry(
+            hist_field.inner,
+            textvariable=dlg_hist_limit_var,
+            width=6,
+            font=font_norm,
+            bg=self.BG_SURFACE,
+            fg=self.TEXT_MAIN,
+            bd=0,
+            highlightthickness=0,
+        )
+        hist_entry.pack(fill=tk.BOTH, expand=True)
+        hist_entry.bind("<FocusIn>", lambda _e: hist_field.set_focus(True))
+        hist_entry.bind("<FocusOut>", lambda _e: hist_field.set_focus(False))
+
+        lbl_storage_path = tk.Label(
+            frame,
+            text="保存先指定（任意）:",
+            bg=self.BG_CARD,
+            fg=self.TEXT_SUB,
+            font=font_note,
+        )
+        db_row = tk.Frame(frame, bg=self.BG_CARD)
+        db_field = RoundedField(
+            db_row, bg_outer=self.BG_CARD, bg_field=self.BG_SURFACE, radius=7, height=26
+        )
+        db_field.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        db_entry = tk.Entry(
+            db_field.inner,
+            textvariable=dlg_custom_path_var,
+            font=font_norm,
+            bg=self.BG_SURFACE,
+            fg=self.TEXT_MAIN,
+            bd=0,
+            highlightthickness=0,
+        )
+        db_entry.pack(fill=tk.BOTH, expand=True)
+        db_entry.bind("<FocusIn>", lambda _e: db_field.set_focus(True))
+        db_entry.bind("<FocusOut>", lambda _e: db_field.set_focus(False))
+
+        btn_browse_storage = RoundedButton(
+            db_row,
+            text="参照...",
+            command=browse_storage_file,
+            bg_outer=self.BG_CARD,
+            variant="secondary",
+            width=76,
+            height=26,
+            radius=7,
+        )
+        btn_browse_storage.pack(side=tk.LEFT)
+
+        def sync_storage_controls():
+            is_on = is_auto_save_active()
+            st = tk.NORMAL if is_on else tk.DISABLED
+            fg_c = self.TEXT_SUB if is_on else "#94a3b8"
+            bg_c = self.BG_SURFACE if is_on else "#f1f5f9"
+            lbl_fmt.config(fg=fg_c)
+            lbl_hist.config(fg=fg_c)
+            lbl_storage_path.config(fg=fg_c)
+            storage_fmt_select.set_enabled(is_on)
+            hist_entry.config(state=st, fg=self.TEXT_MAIN if is_on else "#94a3b8", bg=bg_c)
+            hist_field.set_focus(False)
+            hist_field.set_field_bg(bg_c)
+            db_entry.config(state=st, fg=self.TEXT_MAIN if is_on else "#94a3b8", bg=bg_c)
+            db_field.set_focus(False)
+            db_field.set_field_bg(bg_c)
+            btn_browse_storage.set_state(st)
+
+        ModernCheckbutton(
+            frame,
+            text="置換テキストの自動保存",
+            variable=dlg_save_texts_var,
+            bg_outer=self.BG_CARD,
+            command=sync_storage_controls,
+            font=font_norm,
+        ).pack(fill=tk.X, pady=(0, 2))
+
+        ModernCheckbutton(
+            frame,
+            text="画面レイアウト・検索条件・履歴の自動保存",
+            variable=dlg_save_layout_var,
+            bg_outer=self.BG_CARD,
+            command=sync_storage_controls,
+            font=font_norm,
+        ).pack(fill=tk.X, pady=(0, 4))
+
+        opt_sub_row.pack(fill=tk.X, pady=(0, 2))
+        lbl_fmt.pack(side=tk.LEFT, padx=(0, 4))
+        storage_fmt_select.pack(side=tk.LEFT, padx=(0, 14))
+        lbl_hist.pack(side=tk.LEFT, padx=(0, 4))
+        hist_field.pack(side=tk.LEFT)
+        lbl_storage_path.pack(anchor="w")
+        db_row.pack(fill=tk.X, pady=(2, 6))
+        sync_storage_controls()
+
+        tk.Frame(frame, height=1, bg=self.BORDER_SOFT).pack(fill=tk.X, pady=(2, 6))
+
+        tk.Label(
+            frame,
+            text="プレビュー・表示・シンタックスハイライト・文字サイズ",
+            bg=self.BG_CARD,
+            fg=self.TEXT_MAIN,
+            font=("Meiryo UI", 9, "bold"),
+        ).pack(anchor="w", pady=(0, 3))
+
+        ModernCheckbutton(
+            frame,
+            text="一括置換の前に「置換前プレビュー」画面を表示する",
+            variable=dlg_preview_var,
+            bg_outer=self.BG_CARD,
+            font=font_norm,
+        ).pack(fill=tk.X, pady=(0, 2))
+
+        ModernCheckbutton(
+            frame,
+            text="検索実行前に確認ダイアログを表示する",
+            variable=dlg_confirm_search_var,
+            bg_outer=self.BG_CARD,
+            font=font_norm,
+        ).pack(fill=tk.X, pady=(0, 2))
+
+        ModernCheckbutton(
+            frame,
+            text="一括置換実行前に確認ダイアログを表示する",
+            variable=dlg_confirm_replace_var,
+            bg_outer=self.BG_CARD,
+            font=font_norm,
+        ).pack(fill=tk.X, pady=(0, 2))
+
+        ModernCheckbutton(
+            frame,
+            text="検索するテキストと置き換えるテキストのスクロールを連動する",
+            variable=dlg_sync_scroll_var,
+            bg_outer=self.BG_CARD,
+            font=font_norm,
+        ).pack(fill=tk.X, pady=(0, 2))
+
+        ModernCheckbutton(
+            frame,
+            text="絵文字・特殊文字のグラフィカル強調を表示する",
+            variable=dlg_special_glyph_var,
+            bg_outer=self.BG_CARD,
+            font=font_norm,
+        ).pack(fill=tk.X, pady=(0, 4))
+
+        font_size_row = tk.Frame(frame, bg=self.BG_CARD)
+        font_size_row.pack(fill=tk.X, pady=(0, 4))
+        tk.Label(
+            font_size_row,
+            text="テキスト欄の文字サイズ (8〜24 pt):",
+            bg=self.BG_CARD,
+            fg=self.TEXT_SUB,
+            font=font_note,
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        fs_field = RoundedField(
+            font_size_row,
+            bg_outer=self.BG_CARD,
+            bg_field=self.BG_SURFACE,
+            radius=7,
+            height=26,
+            pad_x=6,
+            pad_y=2,
+        )
+        fs_field.pack(side=tk.LEFT)
+        fs_entry = tk.Entry(
+            fs_field.inner,
+            textvariable=dlg_font_size_var,
+            width=6,
+            font=font_norm,
+            bg=self.BG_SURFACE,
+            fg=self.TEXT_MAIN,
+            bd=0,
+            highlightthickness=0,
+        )
+        fs_entry.pack(fill=tk.BOTH, expand=True)
+        fs_entry.bind("<FocusIn>", lambda _e: fs_field.set_focus(True))
+        fs_entry.bind("<FocusOut>", lambda _e: fs_field.set_focus(False))
+
+        syntax_row = tk.Frame(frame, bg=self.BG_CARD)
+        syntax_row.pack(fill=tk.X, pady=(0, 2))
+        lbl_syn_lang = tk.Label(
+            syntax_row, text="言語:", bg=self.BG_CARD, fg=self.TEXT_SUB, font=font_note
+        )
+        lang_select = ModernSelectBox(
+            syntax_row,
+            variable=dlg_syntax_lang_var,
+            values=lang_keys,
+            bg_outer=self.BG_CARD,
+            bg_field=self.BG_SURFACE,
+            height=26,
+            font=font_norm,
+            enabled=dlg_syntax_enabled_var.get(),
+        )
+
+        lbl_syn_ext = tk.Label(
+            frame,
+            text="外部シンタックス定義ファイルの読込（JSON形式）:",
+            bg=self.BG_CARD,
+            fg=self.TEXT_SUB,
+            font=font_note,
+        )
+        syn_ext_row = tk.Frame(frame, bg=self.BG_CARD)
+        syn_ext_field = RoundedField(
+            syn_ext_row, bg_outer=self.BG_CARD, bg_field=self.BG_SURFACE, radius=7, height=26
+        )
+        syn_ext_field.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        syn_ext_entry = tk.Entry(
+            syn_ext_field.inner,
+            textvariable=dlg_syntax_ext_var,
+            font=font_norm,
+            bg=self.BG_SURFACE,
+            fg=self.TEXT_MAIN,
+            bd=0,
+            highlightthickness=0,
+        )
+        syn_ext_entry.pack(fill=tk.BOTH, expand=True)
+        syn_ext_entry.bind("<FocusIn>", lambda _e: syn_ext_field.set_focus(True))
+        syn_ext_entry.bind("<FocusOut>", lambda _e: syn_ext_field.set_focus(False))
+        btn_browse_syn_ext = RoundedButton(
+            syn_ext_row,
+            text="読込...",
+            command=browse_syntax_ext,
+            bg_outer=self.BG_CARD,
+            variant="secondary",
+            width=76,
+            height=26,
+            radius=7,
+        )
+        btn_browse_syn_ext.pack(side=tk.LEFT)
+
+        lbl_syn_note = tk.Label(
+            frame,
+            text="※ 外部シンタックス定義ファイルの読込・言語設定は「OK」ボタンを押すまで反映されません。",
+            bg=self.BG_CARD,
+            fg="#b45309",
+            font=font_note,
+        )
+
+        def sync_syntax_controls():
+            is_on = dlg_syntax_enabled_var.get()
+            st = tk.NORMAL if is_on else tk.DISABLED
+            fg_c = self.TEXT_SUB if is_on else "#94a3b8"
+            bg_c = self.BG_SURFACE if is_on else "#f1f5f9"
+            lbl_syn_lang.config(fg=fg_c)
+            lbl_syn_ext.config(fg=fg_c)
+            lbl_syn_note.config(fg="#b45309" if is_on else "#94a3b8")
+            lang_select.set_enabled(is_on)
+            syn_ext_entry.config(
+                state=st, fg=self.TEXT_MAIN if is_on else "#94a3b8", bg=bg_c
+            )
+            syn_ext_field.set_focus(False)
+            syn_ext_field.set_field_bg(bg_c)
+            btn_browse_syn_ext.set_state(st)
+
+        ModernCheckbutton(
+            syntax_row,
+            text="シンタックスハイライトを有効にする",
+            variable=dlg_syntax_enabled_var,
+            bg_outer=self.BG_CARD,
+            command=sync_syntax_controls,
+            font=font_norm,
+            width=245,
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        lbl_syn_lang.pack(side=tk.LEFT, padx=(0, 4))
+        lang_select.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        lbl_syn_ext.pack(anchor="w", pady=(2, 0))
+        syn_ext_row.pack(fill=tk.X, pady=(2, 2))
+        lbl_syn_note.pack(anchor="w", pady=(0, 6))
+        sync_syntax_controls()
+
+        zero_row = tk.Frame(frame, bg=self.BG_CARD)
+        zero_row.pack(fill=tk.X, pady=(0, 6))
+        tk.Label(
+            zero_row,
+            text="置換0件ファイルの扱い:",
+            bg=self.BG_CARD,
+            fg=self.TEXT_SUB,
+            font=font_note,
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        ModernSelectBox(
+            zero_row,
+            variable=dlg_zero_mode_var,
+            values=self.ZERO_ROW_OPTIONS,
+            bg_outer=self.BG_CARD,
+            bg_field=self.BG_SURFACE,
+            height=28,
+            font=font_norm,
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        tk.Frame(frame, height=1, bg=self.BORDER_SOFT).pack(fill=tk.X, pady=(2, 6))
+
+        tk.Label(
+            frame,
+            text="日付保持設定",
+            bg=self.BG_CARD,
+            fg=self.TEXT_MAIN,
+            font=("Meiryo UI", 9, "bold"),
+        ).pack(anchor="w", pady=(0, 3))
+
+        date_kinds_row = tk.Frame(frame, bg=self.BG_CARD)
+        chk_mtime = ModernCheckbutton(
+            date_kinds_row,
+            text="更新日時を保持",
+            variable=dlg_mtime_var,
+            bg_outer=self.BG_CARD,
+            font=font_norm,
+            enabled=dlg_all_dates_var.get(),
+            width=136,
+        )
+        chk_mtime.pack(side=tk.LEFT, padx=(0, 4))
+
+        chk_ctime = ModernCheckbutton(
+            date_kinds_row,
+            text="作成日時を保持",
+            variable=dlg_ctime_var,
+            bg_outer=self.BG_CARD,
+            font=font_norm,
+            enabled=dlg_all_dates_var.get(),
+            width=136,
+        )
+        chk_ctime.pack(side=tk.LEFT, padx=(0, 4))
+
+        chk_atime = ModernCheckbutton(
+            date_kinds_row,
+            text="アクセス日時を保持",
+            variable=dlg_atime_var,
+            bg_outer=self.BG_CARD,
+            font=font_norm,
+            enabled=dlg_all_dates_var.get(),
+            width=156,
+        )
+        chk_atime.pack(side=tk.LEFT)
+
+        def on_toggle_dlg_all_dates():
+            is_on = dlg_all_dates_var.get()
+            if is_on:
+                if not dlg_mtime_var.get() and not dlg_ctime_var.get() and not dlg_atime_var.get():
+                    dlg_mtime_var.set(True)
+                    dlg_ctime_var.set(True)
+            else:
+                dlg_mtime_var.set(False)
+                dlg_ctime_var.set(False)
+                dlg_atime_var.set(False)
+            chk_mtime.set_enabled(is_on)
+            chk_ctime.set_enabled(is_on)
+            chk_atime.set_enabled(is_on)
+
+        ModernCheckbutton(
+            frame,
+            text="ファイルの日付を保持する",
+            variable=dlg_all_dates_var,
+            bg_outer=self.BG_CARD,
+            command=on_toggle_dlg_all_dates,
+            font=font_norm,
+        ).pack(fill=tk.X, pady=(0, 2))
+        date_kinds_row.pack(fill=tk.X, padx=(18, 0), pady=(1, 6))
+
+        tk.Frame(frame, height=1, bg=self.BORDER_SOFT).pack(fill=tk.X, pady=(0, 6))
+
+        tk.Label(
+            frame,
+            text="置換前バックアップ設定（保存先・世代管理）",
+            bg=self.BG_CARD,
+            fg=self.TEXT_MAIN,
+            font=("Meiryo UI", 9, "bold"),
+        ).pack(anchor="w", pady=(0, 3))
+
+        lbl_bk_dir = tk.Label(
+            frame,
+            text="バックアップ先フォルダ:",
+            bg=self.BG_CARD,
+            fg=self.TEXT_SUB,
+            font=font_note,
+        )
+        bk_row = tk.Frame(frame, bg=self.BG_CARD)
+        bk_field = RoundedField(
+            bk_row, bg_outer=self.BG_CARD, bg_field=self.BG_SURFACE, radius=7, height=26
+        )
+        bk_field.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        bk_entry = tk.Entry(
+            bk_field.inner,
+            textvariable=dlg_backup_dir_var,
+            font=font_norm,
+            bg=self.BG_SURFACE,
+            fg=self.TEXT_MAIN,
+            bd=0,
+            highlightthickness=0,
+        )
+        bk_entry.pack(fill=tk.BOTH, expand=True)
+        bk_entry.bind("<FocusIn>", lambda _e: bk_field.set_focus(True))
+        bk_entry.bind("<FocusOut>", lambda _e: bk_field.set_focus(False))
+        btn_bk_browse = RoundedButton(
+            bk_row,
+            text="参照...",
+            command=browse_backup_dir,
+            bg_outer=self.BG_CARD,
+            variant="secondary",
+            width=76,
+            height=26,
+            radius=7,
+        )
+        btn_bk_browse.pack(side=tk.LEFT)
+
+        bk_gens_row = tk.Frame(frame, bg=self.BG_CARD)
+        lbl_bk_gens = tk.Label(
+            bk_gens_row,
+            text="世代管理（0で無制限）:",
+            bg=self.BG_CARD,
+            fg=self.TEXT_SUB,
+            font=font_note,
+        )
+        lbl_bk_gens.pack(side=tk.LEFT, padx=(0, 6))
+        bk_gens_field = RoundedField(
+            bk_gens_row,
+            bg_outer=self.BG_CARD,
+            bg_field=self.BG_SURFACE,
+            radius=7,
+            height=26,
+            pad_x=6,
+            pad_y=2,
+        )
+        bk_gens_field.pack(side=tk.LEFT)
+        bk_gens_entry = tk.Entry(
+            bk_gens_field.inner,
+            textvariable=dlg_backup_gens_var,
+            width=6,
+            font=font_norm,
+            bg=self.BG_SURFACE,
+            fg=self.TEXT_MAIN,
+            bd=0,
+            highlightthickness=0,
+        )
+        bk_gens_entry.pack(fill=tk.BOTH, expand=True)
+        bk_gens_entry.bind("<FocusIn>", lambda _e: bk_gens_field.set_focus(True))
+        bk_gens_entry.bind("<FocusOut>", lambda _e: bk_gens_field.set_focus(False))
+
+        def sync_backup_controls():
+            is_on = dlg_backup_var.get()
+            st = tk.NORMAL if is_on else tk.DISABLED
+            fg_c = self.TEXT_SUB if is_on else "#94a3b8"
+            bg_c = self.BG_SURFACE if is_on else "#f1f5f9"
+            lbl_bk_dir.config(fg=fg_c)
+            lbl_bk_gens.config(fg=fg_c)
+            bk_entry.config(state=st, fg=self.TEXT_MAIN if is_on else "#94a3b8", bg=bg_c)
+            bk_gens_entry.config(state=st, fg=self.TEXT_MAIN if is_on else "#94a3b8", bg=bg_c)
+            bk_field.set_focus(False)
+            bk_field.set_field_bg(bg_c)
+            bk_gens_field.set_focus(False)
+            bk_gens_field.set_field_bg(bg_c)
+            btn_bk_browse.set_state(st)
+
+        ModernCheckbutton(
+            frame,
+            text="置換実行前に元ファイルをバックアップする",
+            variable=dlg_backup_var,
+            bg_outer=self.BG_CARD,
+            command=sync_backup_controls,
+            font=font_norm,
+        ).pack(fill=tk.X, pady=(0, 2))
+        lbl_bk_dir.pack(anchor="w")
+        bk_row.pack(fill=tk.X, pady=(2, 4))
+        bk_gens_row.pack(fill=tk.X, pady=(0, 6))
+        sync_backup_controls()
+
+        tk.Frame(frame, height=1, bg=self.BORDER_SOFT).pack(fill=tk.X, pady=(0, 6))
+
+        tk.Label(
+            frame,
+            text="外部エディタ連携",
+            bg=self.BG_CARD,
+            fg=self.TEXT_MAIN,
+            font=("Meiryo UI", 9, "bold"),
+        ).pack(anchor="w", pady=(0, 3))
+
+        lbl_exe_path = tk.Label(
+            frame,
+            text="外部エディタ実行ファイルのパス:",
+            bg=self.BG_CARD,
+            fg=self.TEXT_SUB,
+            font=font_note,
+        )
+        exe_row = tk.Frame(frame, bg=self.BG_CARD)
+        exe_field = RoundedField(
+            exe_row, bg_outer=self.BG_CARD, bg_field=self.BG_SURFACE, radius=7, height=26
+        )
+        exe_field.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        exe_entry = tk.Entry(
+            exe_field.inner,
+            textvariable=exe_var,
+            font=font_norm,
+            bg=self.BG_SURFACE,
+            fg=self.TEXT_MAIN,
+            bd=0,
+            highlightthickness=0,
+        )
+        exe_entry.pack(fill=tk.BOTH, expand=True)
+        exe_entry.bind("<FocusIn>", lambda _e: exe_field.set_focus(True))
+        exe_entry.bind("<FocusOut>", lambda _e: exe_field.set_focus(False))
+
+        btn_browse_exe = RoundedButton(
+            exe_row,
+            text="参照...",
+            command=browse_exe,
+            bg_outer=self.BG_CARD,
+            variant="secondary",
+            width=76,
+            height=26,
+            radius=7,
+        )
+        btn_browse_exe.pack(side=tk.LEFT)
+
+        lbl_exe_args = tk.Label(
+            frame,
+            text="起動オプション引数（任意）:",
+            bg=self.BG_CARD,
+            fg=self.TEXT_SUB,
+            font=font_note,
+        )
+        args_field = RoundedField(
+            frame, bg_outer=self.BG_CARD, bg_field=self.BG_SURFACE, radius=7, height=26
+        )
+        args_entry = tk.Entry(
+            args_field.inner,
+            textvariable=args_var,
+            font=font_norm,
+            bg=self.BG_SURFACE,
+            fg=self.TEXT_MAIN,
+            bd=0,
+            highlightthickness=0,
+        )
+        args_entry.pack(fill=tk.BOTH, expand=True)
+        args_entry.bind("<FocusIn>", lambda _e: args_field.set_focus(True))
+        args_entry.bind("<FocusOut>", lambda _e: args_field.set_focus(False))
+
+        lbl_cmd_prev = tk.Label(
+            frame,
+            text="実行コマンドプレビュー:",
+            bg=self.BG_CARD,
+            fg=self.TEXT_SUB,
+            font=font_note,
+        )
+        prev_field = RoundedField(
+            frame, bg_outer=self.BG_CARD, bg_field="#f1f5f9", radius=7, height=26
+        )
+        tk.Entry(
+            prev_field.inner,
+            textvariable=preview_var,
+            state="readonly",
+            readonlybackground="#f1f5f9",
+            fg=self.TEXT_SUB,
+            bd=0,
+            highlightthickness=0,
+            font=("Consolas", 9),
+        ).pack(fill=tk.BOTH, expand=True)
+
+        def sync_exec_controls():
+            is_on = enabled_var.get()
+            st = tk.NORMAL if is_on else tk.DISABLED
+            fg_c = self.TEXT_SUB if is_on else "#94a3b8"
+            bg_c = self.BG_SURFACE if is_on else "#f1f5f9"
+            lbl_exe_path.config(fg=fg_c)
+            lbl_exe_args.config(fg=fg_c)
+            lbl_cmd_prev.config(fg=fg_c)
+            exe_entry.config(state=st, fg=self.TEXT_MAIN if is_on else "#94a3b8", bg=bg_c)
+            args_entry.config(state=st, fg=self.TEXT_MAIN if is_on else "#94a3b8", bg=bg_c)
+            exe_field.set_focus(False)
+            exe_field.set_field_bg(bg_c)
+            args_field.set_focus(False)
+            args_field.set_field_bg(bg_c)
+            btn_browse_exe.set_state(st)
+
+        ModernCheckbutton(
+            frame,
+            text="ダブルクリック時に外部エディタで開く",
+            variable=enabled_var,
+            bg_outer=self.BG_CARD,
+            command=lambda: (update_preview(), sync_exec_controls()),
+            font=font_norm,
+        ).pack(fill=tk.X, pady=(0, 4))
+        lbl_exe_path.pack(anchor="w")
+        exe_row.pack(fill=tk.X, pady=(1, 4))
+        lbl_exe_args.pack(anchor="w")
+        args_field.pack(fill=tk.X, pady=(1, 4))
+        lbl_cmd_prev.pack(anchor="w")
+        prev_field.pack(fill=tk.X, pady=(1, 6))
+        sync_exec_controls()
+
+        exe_var.trace_add("write", update_preview)
+        args_var.trace_add("write", update_preview)
+        update_preview()
+
+        def save_and_close():
+            h_raw = dlg_hist_limit_var.get().strip()
+            if not h_raw.isdigit() or int(h_raw) < 1:
+                ModernDialog.show_warning(
+                    dlg, "確認", "履歴保存件数は 1 以上の整数で入力してください。"
+                )
+                return
+            g_raw = dlg_backup_gens_var.get().strip()
+            if not g_raw.isdigit():
+                ModernDialog.show_warning(
+                    dlg, "確認", "保持世代数は 0 以上の整数で入力してください。"
+                )
+                return
+            fs_raw = dlg_font_size_var.get().strip()
+            if not fs_raw.isdigit() or not (8 <= int(fs_raw) <= 24):
+                ModernDialog.show_warning(
+                    dlg, "確認", "文字サイズは 8〜24 の整数で入力してください。"
+                )
+                return
+
+            ext_path_val = (
+                dlg_syntax_ext_var.get().strip()
+                if dlg_syntax_enabled_var.get()
+                else self.syntax_ext_file_path
+            )
+            merged_specs, syn_err = load_merged_syntax_specs(ext_path_val)
+            if syn_err:
+                ModernDialog.show_warning(dlg, "確認", syn_err)
+                return
+
+            self.auto_save_texts_var.set(dlg_save_texts_var.get())
+            self.auto_save_layout_var.set(dlg_save_layout_var.get())
+
+            if is_auto_save_active():
+                try:
+                    ok_storage = self._apply_storage_change(
+                        dlg_storage_fmt_var.get(), dlg_custom_path_var.get()
+                    )
+                    if not ok_storage:
+                        return
+                except OSError as exc:
+                    ModernDialog.show_error(
+                        dlg, "エラー", f"設定ファイルの保存先を変更できませんでした:\n{exc}"
+                    )
+                    return
+
+            self.history_limit = int(h_raw)
+            self.backup_max_gens = int(g_raw)
+            self.editor_font_size = int(fs_raw)
+            self.preview_before_replace = dlg_preview_var.get()
+            self.confirm_search = dlg_confirm_search_var.get()
+            self.confirm_replace = dlg_confirm_replace_var.get()
+            self.sync_text_scroll = dlg_sync_scroll_var.get()
+            self.zero_row_mode = dlg_zero_mode_var.get()
+            self.special_glyph_enabled = dlg_special_glyph_var.get()
+
+            self.syntax_ext_file_path = ext_path_val
+            self.active_syntax_specs = merged_specs
+            self.syntax_highlight_enabled = dlg_syntax_enabled_var.get()
+            chosen_lang = dlg_syntax_lang_var.get()
+            self.syntax_language = (
+                chosen_lang
+                if chosen_lang in self.active_syntax_specs
+                else next(iter(self.active_syntax_specs.keys()), self.DEFAULT_SYNTAX_LANG)
+            )
+
+            dates_flag = bool(dlg_all_dates_var.get())
+            m_flag = bool(dlg_mtime_var.get()) if dates_flag else False
+            c_flag = bool(dlg_ctime_var.get()) if dates_flag else False
+            a_flag = bool(dlg_atime_var.get()) if dates_flag else False
+            any_date_sub = bool(m_flag or c_flag or a_flag)
+            self.preserve_dates_var.set(any_date_sub)
+            self.preserve_mtime_var.set(m_flag if any_date_sub else False)
+            self.preserve_ctime_var.set(c_flag if any_date_sub else False)
+            self.preserve_atime_var.set(a_flag if any_date_sub else False)
+
+            self.backup_enabled = dlg_backup_var.get()
+            self.backup_dir_path = dlg_backup_dir_var.get().strip()
+
+            self.exec_option_enabled = enabled_var.get()
+            self.exec_program_path = exe_var.get().strip()
+            self.exec_extra_args = args_var.get().strip()
+
+            self._apply_editor_font_size()
+            self._save_all_ui_state_now()
+            if self.storage_consent_granted:
+                self._write_storage_locator()
+            self.status_msg_var.set(f"設定を保存しました: {self.storage_path}")
+            dlg.destroy()
+
+        RoundedButton(
+            bottom_bar,
+            text="バックアップを開く",
+            command=self.open_backup_folder,
+            bg_outer=self.BG_CARD,
+            variant="subtle",
+            width=124,
+            height=28,
+            radius=7,
+            font=("Meiryo UI", 8),
+        ).pack(side=tk.LEFT)
+
+        RoundedButton(
+            bottom_bar,
+            text="キャンセル",
+            command=dlg.destroy,
+            bg_outer=self.BG_CARD,
+            variant="secondary",
+            width=84,
+            height=28,
+            radius=7,
+        ).pack(side=tk.RIGHT)
+
+        RoundedButton(
+            bottom_bar,
+            text="OK",
+            command=save_and_close,
+            bg_outer=self.BG_CARD,
+            variant="primary",
+            width=80,
+            height=28,
+            radius=7,
+            font=("Meiryo UI", 9, "bold"),
+        ).pack(side=tk.RIGHT, padx=(0, 6))
+
+        dlg.update_idletasks()
+        px = self.root.winfo_rootx() + (self.root.winfo_width() - dlg.winfo_width()) // 2
+        py = self.root.winfo_rooty() + (self.root.winfo_height() - dlg.winfo_height()) // 2
+        dlg.geometry(f"+{max(20, px)}+{max(20, py)}")
+
+    def show_help_dialog(self):
+        help_text = (
+            "【基本的な使い方】\n"
+            "1.「検索対象と条件」で対象フォルダ・フィルタ・除外パターン・文字コードを指定します。\n"
+            "2.「検索するテキスト」「置き換えるテキスト」に複数行テキストを入力します。\n"
+            "（右クリックメニューから入れ替えも可能）。\n"
+            "3.「ツール」→「対象ファイルを検索」で一致ファイルを抽出し、\n"
+            "「ツール」→「一括置換を実行」で一括置換します。\n"
+            "（プレビュー自動表示がONの場合は先に差分画面が開きます）\n\n"
+            "【バックアップ・復元】\n"
+            "・バックアップと復元：相対パスを維持して「バックアップフォルダ(日付別)」に保存され、\n"
+            "「ツール」→「バックアップから復元...」から世代やファイル単位で復元できます。\n\n"
+            "【表示のカスタマイズ】\n"
+            "・シンタックスハイライト：主要プログラム10言語のコード色分けを行えます。\n"
+            "・お好みで外部JSON定義ファイルを読み込んで、表示をカスタマイズすることもできます。\n"
+            "・文字サイズ調整：設定画面から文字サイズの調節ができます。\n"
+            "・絵文字・特殊文字のカジュアル表示(カラー表示)のON/OFFができます。\n\n"
+            "【一覧の複数行操作】\n"
+            "・Shift + クリック：範囲内のチェックを一括切替\n"
+            "・Ctrl + クリック：複数行を選択\n"
+            "・Space キー：選択中すべての行のチェックを一括切替"
+        )
+        ModernDialog.show_info(self.root, "操作ガイド", help_text)
+
+    def show_about_dialog(self):
+        current_year = datetime.datetime.now().year
+        about_text = (
+            "MultiTextReplacer - 複数行テキスト一括置換ツール\n"
+            "（Unicode / 特殊文字対応・複数行一括置換ユーティリティ）\n\n"
+            "【開発ステータス】\n"
+            "  開発終了済み（現状渡し / Archived）\n"
+            "  今後のアップデート・機能追加・不具合修正の予定はありません。\n"
+            "  サポート・お問い合わせ対応も終了しております。\n\n"
+            "対応文字コード:\n"
+            "  UTF-8 / UTF-8(BOM付) / Shift_JIS(CP932) / EUC-JP\n\n"
+            "------------------------------------------------------------\n"
+            "【LICENSE】\n"
+            f"Copyright (c) 2016-{current_year} しくいちの散歩道\n"
+            "作者名 : しくいち\n"
+            "連絡先 : software@491mhz.net\n\n"
+            "リポジトリ : https://github.com/shikuichi/MultiTextReplacer\n\n"
+            "本ソフトウェアは GNU General Public License v3 (GNUv3) に基づき\n"
+            "頒布しています。各自での改変・バグ修正・再配布は自由に行えます。\n"
+            "※メール等によるサポート・お問い合わせ対応は一切行っておりません。\n\n"
+            "------------------------------------------------------------\n"
+            "【謝辞 / Special Thanks】\n"
+            "本ソフトの操作体系およびワークフロー設計は、\n"
+            "株式会社ドリームハイブ様制作の「GrepReplace」の\n"
+            "優れた使い心地に深く感銘を受け、参考にさせていただきました。\n"
+            "素晴らしいツールの開発・公開に心より感謝申し上げます。\n\n"
+            "※本ソフトは独自に新規開発された別プログラムであり、\n"
+            " 株式会社ドリームハイブ様の公式製品ではありません。"
+        )
+        ModernDialog.show_info(self.root, "このアプリについて", about_text)
+
+    def on_exit(self):
+        if self.is_running:
+            if not ModernDialog.ask_yes_no(
+                self.root,
+                "終了の確認",
+                "現在処理を実行中です。中断して終了しますか？",
+                confirm_text="中断して終了",
+                cancel_text="続ける",
+            ):
+                return
+            self.stop_event.set()
+        self._save_all_ui_state_now()
+        if self.storage_consent_granted:
+            self._write_storage_locator()
+        self.root.destroy()
+
+    def select_folder(self):
+        selected = filedialog.askdirectory()
+        if selected:
+            normalized = os.path.normpath(selected)
+            self.dir_var.set(normalized)
+            self._add_history("dir", normalized)
+            self._load_history_to_combos()
+            self._schedule_save_layout()
+
+    def show_text_helper_menu(self, event, is_before: bool):
+        target_widget = self.before_text if is_before else self.after_text
+        hist_cat = "before_text_hist" if is_before else "after_text_hist"
+
+        items = [
+            {
+                "label": "テキストファイルから読込...",
+                "command": lambda: self._load_text_from_file(target_widget),
+            },
+            {
+                "label": "保存済みの入力履歴から読込",
+                "submenu": self._build_text_history_items(target_widget, hist_cat),
+            },
+            {
+                "label": "プリセットから読込",
+                "submenu": self._build_preset_submenu_items(),
+            },
+            {
+                "label": "プリセット管理...",
+                "command": self.open_preset_dialog,
+            },
+            {"type": "separator"},
+            {
+                "label": "入力内容をクリア",
+                "command": lambda: self._replace_text_widget_content(target_widget, ""),
+            },
+        ]
+        popup = ModernPopupMenu(self.root, items=items, min_width=235, bg_outer=self.BG_APP)
+        serial = getattr(event, "serial", None)
+        popup.show_at(event.x_root, event.y_root, event_serial=serial)
+
+    def _load_text_from_file(self, widget: tk.Text):
+        filepath = filedialog.askopenfilename(
+            filetypes=[("テキストファイル", "*.txt;*.html;*.csv;*.md"), ("すべてのファイル", "*.*")]
+        )
+        if not filepath:
+            return
+        content, _ = self._read_file_with_encoding(filepath, "自動判別")
+        if content is not None:
+            self._replace_text_widget_content(widget, content)
+        else:
+            ModernDialog.show_error(
+                self.root, "エラー", "ファイルの文字コードを判別できませんでした。"
+            )
+
+    def clear_file_list(self):
+        self.tree.delete(*self.tree.get_children())
+        self.item_data.clear()
+        self.last_anchor_item = None
+        self._update_count_status()
+
+    def _update_count_status(self):
+        total = len(self.tree.get_children())
+        self.status_count_var.set(f"抽出ファイル数: {total}")
+
+    def _read_file_with_encoding(
+        self, filepath: str, enc_option: str
+    ) -> tuple[str | None, str | None]:
+        enc_map = {
+            "UTF-8": ["utf-8"],
+            "UTF-8 (BOM付)": ["utf-8-sig"],
+            "Shift_JIS (CP932)": ["cp932"],
+            "EUC-JP": ["euc_jp"],
+            "自動判別": ["utf-8-sig", "utf-8", "cp932", "euc_jp"],
+        }
+        candidates = enc_map.get(enc_option, ["utf-8-sig", "utf-8", "cp932"])
+
+        for enc in candidates:
+            try:
+                with open(filepath, "r", encoding=enc, newline="") as f:
+                    return f.read(), enc
+            except (UnicodeDecodeError, LookupError):
+                continue
+        return None, None
+
+    def _detect_original_newline(self, text: str) -> str:
+        if "\r\n" in text:
+            return "\r\n"
+        if "\n" in text:
+            return "\n"
+        if "\r" in text:
+            return "\r"
+        return "\r\n"
+
+    def _newline_label(self, nl: str) -> str:
+        if nl == "\r\n":
+            return "CRLF"
+        if nl == "\n":
+            return "LF"
+        if nl == "\r":
+            return "CR"
+        return "-"
+
+    def _apply_target_newline(self, text: str, original_nl: str) -> str:
+        choice = self.newline_var.get()
+        nl_map = {
+            "変更しない": original_nl,
+            "CRLF": "\r\n",
+            "CRLF (Windows)": "\r\n",
+            "LF": "\n",
+            "LF (Unix/Mac)": "\n",
+            "CR": "\r",
+            "CR (旧Mac)": "\r",
+        }
+        target_nl = nl_map.get(choice, original_nl)
+        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        return normalized.replace("\n", target_nl)
+
+    def _set_running_state(self, running: bool):
+        self.is_running = running
+        if running:
+            self.stop_event.clear()
+            self.btn_search.set_state(tk.DISABLED)
+            self.btn_replace.set_state(tk.DISABLED)
+            self.btn_search_stop.set_state(tk.NORMAL)
+            self.btn_replace_stop.set_state(tk.NORMAL)
+            self.progress.pack(fill=tk.X, padx=14, pady=(2, 6))
+            self.progress.start(12)
+            self._start_loader()
+        else:
+            self.btn_search.set_state(tk.NORMAL)
+            self.btn_replace.set_state(tk.NORMAL)
+            self.btn_search_stop.set_state(tk.DISABLED)
+            self.btn_replace_stop.set_state(tk.DISABLED)
+            self.progress.stop()
+            self.progress["value"] = 0
+            self.progress.pack_forget()
+            self._stop_loader()
+
+    def request_stop(self):
+        if not self.is_running:
+            return
+        if ModernDialog.ask_yes_no(
+            self.root,
+            "処理の中断",
+            "現在実行中の処理を中断しますか？",
+            confirm_text="中断する",
+            cancel_text="続行する",
+        ):
+            self.stop_event.set()
+            self.status_msg_var.set("中断処理を要求しました...")
+
+    def start_search(self):
+        if self.is_running:
+            return
+        target_dir = self.dir_var.get().strip()
+        if not target_dir or not os.path.isdir(target_dir):
+            ModernDialog.show_warning(self.root, "確認", "有効な検索対象フォルダを指定してください。")
+            return
+
+        search_str = self.before_text.get("1.0", "end-1c")
+        if not search_str:
+            ModernDialog.show_warning(self.root, "確認", "「検索するテキスト」を入力してください。")
+            return
+
+        normalized_dir = os.path.normpath(target_dir)
+        sub_label = "含む" if self.sub_var.get() else "含まない"
+        exclude_disp = self.exclude_var.get().strip() or "(なし)"
+        if self.confirm_search:
+            if not ModernDialog.ask_yes_no(
+                self.root,
+                "検索開始の確認",
+                f"以下の条件でファイル検索を開始しますか？\n\n"
+                f"・対象フォルダ: {normalized_dir}\n"
+                f"・サブフォルダ: {sub_label}\n"
+                f"・ファイル名フィルタ: {self.filter_var.get()}\n"
+                f"・除外パターン: {exclude_disp}\n"
+                f"・読み込み文字コード: {self.encoding_var.get()}",
+                confirm_text="検索開始",
+                cancel_text="キャンセル",
+                variant="primary",
+            ):
+                return
+
+        self._add_history("dir", normalized_dir)
+        self._add_history("filter", self.filter_var.get())
+        self._add_history("exclude", self.exclude_var.get())
+        self._add_history("before_text_hist", search_str, strip_ws=False)
+        self._load_history_to_combos()
+        self._save_all_ui_state_now()
+
+        self.clear_file_list()
+        self._set_running_state(True)
+        self.status_msg_var.set("対象ファイルを検索しています...")
+        abs_backup_root = os.path.abspath(self._get_backup_root_dir())
+
+        thread = threading.Thread(
+            target=self._worker_search,
+            args=(
+                os.path.abspath(normalized_dir),
+                self.sub_var.get(),
+                self.filter_var.get(),
+                self.exclude_var.get(),
+                self.encoding_var.get(),
+                search_str,
+                abs_backup_root,
+            ),
+            daemon=True,
+        )
+        thread.start()
+
+    def _is_excluded(self, name: str, full_path: str, exclude_patterns: list[str]) -> bool:
+        for pat in exclude_patterns:
+            if fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(full_path, pat):
+                return True
+        return False
+
+    def _is_inside_or_same_path(self, candidate_path: str, parent_dir: str) -> bool:
+        try:
+            c_abs = os.path.abspath(candidate_path)
+            p_abs = os.path.abspath(parent_dir)
+            common = os.path.commonpath([p_abs, c_abs])
+            return os.path.normcase(common) == os.path.normcase(p_abs)
+        except ValueError:
+            return False
+
+    def _worker_search(
+        self,
+        target_dir: str,
+        include_sub: bool,
+        filter_str: str,
+        exclude_str: str,
+        enc_option: str,
+        search_str: str,
+        backup_root_abs: str,
+    ):
+        patterns = [p.strip() for p in filter_str.split(";") if p.strip()]
+        if not patterns:
+            patterns = ["*.*"]
+
+        excludes = [e.strip() for e in exclude_str.split(";") if e.strip()]
+
+        norm_search = search_str.replace("\r\n", "\n").replace("\r", "\n")
+        found_files = 0
+        total_hits = 0
+
+        for root_path, dirs, files in os.walk(target_dir, followlinks=False):
+            if self.stop_event.is_set():
+                break
+            if not include_sub:
+                dirs.clear()
+            else:
+                kept_dirs = []
+                for dname in dirs:
+                    d_full = os.path.join(root_path, dname)
+                    if self._is_inside_or_same_path(
+                        d_full, backup_root_abs
+                    ) or self._is_inside_or_same_path(backup_root_abs, d_full):
+                        continue
+                    if excludes and self._is_excluded(dname, d_full, excludes):
+                        continue
+                    kept_dirs.append(dname)
+                dirs[:] = kept_dirs
+
+            for fname in files:
+                if self.stop_event.is_set():
+                    break
+                full_path = os.path.join(root_path, fname)
+                if self._is_inside_or_same_path(full_path, backup_root_abs):
+                    continue
+                if excludes and self._is_excluded(fname, full_path, excludes):
+                    continue
+                if not any(fnmatch.fnmatch(fname, pat) for pat in patterns):
+                    continue
+
+                content, detected_enc = self._read_file_with_encoding(full_path, enc_option)
+                if content is None or detected_enc is None:
+                    continue
+
+                norm_content = content.replace("\r\n", "\n").replace("\r", "\n")
+                hit_count = norm_content.count(norm_search)
+
+                if hit_count > 0:
+                    found_files += 1
+                    total_hits += hit_count
+                    nl_label = self._newline_label(self._detect_original_newline(content))
+                    self.root.after(
+                        0,
+                        self._append_tree_row,
+                        fname,
+                        root_path,
+                        full_path,
+                        hit_count,
+                        detected_enc,
+                        nl_label,
+                    )
+
+        self.root.after(0, self._finish_search, found_files, total_hits, self.stop_event.is_set())
+
+    def _append_tree_row(
+        self,
+        fname: str,
+        folder_path: str,
+        full_path: str,
+        hit_count: int,
+        enc: str,
+        nl_label: str,
+    ):
+        row_idx = len(self.tree.get_children())
+        tag = "evenrow" if row_idx % 2 == 0 else "oddrow"
+        item_id = self.tree.insert(
+            "",
+            tk.END,
+            text="",
+            image=self.img_checked,
+            values=("未処理", fname, folder_path, hit_count, enc, nl_label),
+            tags=(tag,),
+        )
+        self.item_data[item_id] = {
+            "checked": True,
+            "full_path": full_path,
+            "encoding": enc,
+        }
+        self._update_count_status()
+
+    def _finish_search(self, found_files: int, total_hits: int, stopped: bool):
+        self._set_running_state(False)
+        self._update_count_status()
+        self.root.after_idle(self._update_column_dividers)
+
+        if stopped:
+            self.status_msg_var.set(f"検索を中断しました（抽出: {found_files}ファイル）")
+            ModernDialog.show_info(
+                self.root,
+                "検索中断",
+                f"検索処理を中断しました。\n\n途中までに一致したファイル数: {found_files} 件（合計 {total_hits} 箇所）",
+            )
+        else:
+            self.status_msg_var.set("")
+            if found_files == 0:
+                ModernDialog.show_info(
+                    self.root,
+                    "検索完了",
+                    "検索が完了しました。\n\n条件に一致するファイルは見つかりませんでした。",
+                )
+            else:
+                ModernDialog.show_success(
+                    self.root,
+                    "検索完了",
+                    f"検索が完了しました。\n\n・一致ファイル数: {found_files} 件\n・合計一致箇所数: {total_hits} 箇所",
+                )
+
+    def start_replace(self):
+        if self.is_running:
+            return
+        targets = [
+            (item_id, info)
+            for item_id, info in self.item_data.items()
+            if info["checked"] and os.path.isfile(info["full_path"])
+        ]
+        if not targets:
+            ModernDialog.show_warning(
+                self.root, "確認", "置換対象のファイルがチェックされていません。"
+            )
+            return
+
+        search_str = self.before_text.get("1.0", "end-1c")
+        replace_str = self.after_text.get("1.0", "end-1c")
+        if not search_str:
+            ModernDialog.show_warning(self.root, "確認", "「検索するテキスト」を入力してください。")
+            return
+
+        empty_replace_note = (
+            "\n※「置き換えるテキスト」が空欄のため、一致箇所を削除（空文字に置換）します。"
+            if replace_str == ""
+            else ""
+        )
+        backup_note = "\n・バックアップ: 有効" if self.backup_enabled else "\n・バックアップ: オフ"
+
+        if self.confirm_replace:
+            if not ModernDialog.ask_yes_no(
+                self.root,
+                "一括置換の実行確認",
+                f"チェックされているファイルに対して一括置換を実行しますか？{empty_replace_note}\n\n"
+                f"・置換対象ファイル数: {len(targets)} 件\n"
+                f"・読み込み文字コード: {self.encoding_var.get()}\n"
+                f"・保存時の改行コード: {self.newline_var.get()}\n"
+                f"・{self._get_date_mode_summary()}{backup_note}",
+                confirm_text="置換実行",
+                cancel_text="キャンセル",
+                variant="success",
+            ):
+                return
+
+        if self.preview_before_replace:
+            self.open_replace_preview_dialog(proceed_to_replace=True)
+            return
+
+        self._execute_replace_worker(targets, search_str, replace_str)
+
+    def _execute_replace_worker(
+        self, targets: list[tuple[str, dict]], search_str: str, replace_str: str
+    ):
+        eff_mtime, eff_ctime, eff_atime = self._get_effective_date_flags()
+        self._add_history("before_text_hist", search_str, strip_ws=False)
+        if replace_str:
+            self._add_history("after_text_hist", replace_str, strip_ws=False)
+        self._save_all_ui_state_now()
+
+        self._set_running_state(True)
+        self.status_msg_var.set("一括置換を実行しています...")
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        run_folder_name = f"{_BACKUP_FOLDER_PREFIX}{stamp}"
+        search_root_snapshot = self.dir_var.get().strip()
+
+        thread = threading.Thread(
+            target=self._worker_replace,
+            args=(
+                targets,
+                search_str,
+                replace_str,
+                self.encoding_var.get(),
+                eff_mtime,
+                eff_ctime,
+                eff_atime,
+                run_folder_name,
+                search_root_snapshot,
+            ),
+            daemon=True,
+        )
+        thread.start()
+
+    def _worker_replace(
+        self,
+        targets: list[tuple[str, dict]],
+        search_str: str,
+        replace_str: str,
+        enc_option: str,
+        eff_mtime: bool,
+        eff_ctime: bool,
+        eff_atime: bool,
+        run_folder_name: str,
+        search_root_snapshot: str,
+    ):
+        norm_search = search_str.replace("\r\n", "\n").replace("\r", "\n")
+        norm_replace = replace_str.replace("\r\n", "\n").replace("\r", "\n")
+        replaced_files = 0
+        skipped_zero_files = 0
+        total_replaced_count = 0
+        error_files = 0
+        did_backup = False
+        backed_up_records: list[dict] = []
+
+        for item_id, info in targets:
+            if self.stop_event.is_set():
+                break
+
+            full_path = info["full_path"]
+
+            content, used_enc = self._read_file_with_encoding(full_path, enc_option)
+            if content is None:
+                content, used_enc = self._read_file_with_encoding(full_path, "自動判別")
+            if content is None or used_enc is None:
+                error_files += 1
+                self.root.after(0, self._mark_row_error, item_id)
+                continue
+
+            original_nl = self._detect_original_newline(content)
+            norm_content = content.replace("\r\n", "\n").replace("\r", "\n")
+            count = norm_content.count(norm_search)
+
+            if count <= 0:
+                skipped_zero_files += 1
+                self.root.after(0, self._mark_row_skipped, item_id)
+                continue
+
+            replaced_norm = norm_content.replace(norm_search, norm_replace)
+            final_content = self._apply_target_newline(replaced_norm, original_nl)
+
+            if final_content == content:
+                skipped_zero_files += 1
+                self.root.after(0, self._mark_row_skipped, item_id)
+                continue
+
+            snapshot = (
+                capture_file_dates(full_path)
+                if (eff_mtime or eff_ctime or eff_atime)
+                else None
+            )
+
+            new_nl_label = self._newline_label(self._detect_original_newline(final_content))
+            try:
+                rel_path = self._compute_backup_relative_path(
+                    full_path, base_root=search_root_snapshot
+                )
+                self._create_backup_if_enabled(
+                    full_path, run_folder_name, base_root=search_root_snapshot
+                )
+                if self.backup_enabled:
+                    did_backup = True
+                    backed_up_records.append(
+                        {"rel_path": rel_path, "full_path": full_path, "count": count}
+                    )
+
+                with open(full_path, "w", encoding=used_enc, newline="") as f:
+                    f.write(final_content)
+
+                if snapshot is not None:
+                    restore_file_dates(
+                        full_path,
+                        snapshot,
+                        preserve_mtime=eff_mtime,
+                        preserve_ctime=eff_ctime,
+                        preserve_atime=eff_atime,
+                    )
+
+                replaced_files += 1
+                total_replaced_count += count
+                self.root.after(
+                    0, self._mark_row_replaced, item_id, count, used_enc, new_nl_label
+                )
+            except OSError:
+                error_files += 1
+                self.root.after(0, self._mark_row_error, item_id)
+
+        if did_backup and self.backup_enabled:
+            self._write_backup_metadata(
+                run_folder_name=run_folder_name,
+                search_root=search_root_snapshot,
+                search_str=search_str,
+                replace_str=replace_str,
+                backed_up_records=backed_up_records,
+                stopped=self.stop_event.is_set(),
+            )
+            self._prune_old_backups(self._get_backup_root_dir())
+
+        self.root.after(
+            0,
+            self._finish_replace,
+            replaced_files,
+            skipped_zero_files,
+            total_replaced_count,
+            error_files,
+            self.stop_event.is_set(),
+        )
+
+    def _mark_row_replaced(self, item_id: str, count: int, used_enc: str, nl_label: str):
+        if item_id in self.item_data:
+            vals = list(self.tree.item(item_id, "values"))
+            vals[0] = "置換済"
+            vals[3] = count
+            vals[4] = used_enc
+            vals[5] = nl_label
+            self.tree.item(item_id, values=vals)
+
+    def _mark_row_skipped(self, item_id: str):
+        if item_id not in self.item_data:
+            return
+        if self.zero_row_mode == "一覧から除外する":
+            if self.last_anchor_item == item_id:
+                self.last_anchor_item = None
+            del self.item_data[item_id]
+            self.tree.delete(item_id)
+            self._refresh_row_stripes()
+            self._update_count_status()
+        else:
+            vals = list(self.tree.item(item_id, "values"))
+            vals[0] = "未変更"
+            self.tree.item(item_id, values=vals)
+
+    def _mark_row_error(self, item_id: str):
+        if item_id in self.item_data:
+            vals = list(self.tree.item(item_id, "values"))
+            vals[0] = "エラー"
+            self.tree.item(item_id, values=vals)
+
+    def _finish_replace(
+        self,
+        replaced_files: int,
+        skipped_zero_files: int,
+        total_replaced_count: int,
+        error_files: int,
+        stopped: bool,
+    ):
+        self._set_running_state(False)
+        error_note = f"\n・エラー発生ファイル数: {error_files} 件" if error_files > 0 else ""
+
+        if stopped:
+            self.status_msg_var.set(
+                f"置換を中断しました（置換完了: {replaced_files}ファイル / 未書き込み: {skipped_zero_files}ファイル）"
+            )
+            ModernDialog.show_info(
+                self.root,
+                "置換中断",
+                f"一括置換を中断しました。\n\n"
+                f"・中断までに置換完了したファイル数: {replaced_files} 件\n"
+                f"・合計置換箇所数: {total_replaced_count} 箇所\n"
+                f"・置換0件のため未書き込み: {skipped_zero_files} 件\n"
+                f"・{self._get_date_mode_summary()}{error_note}",
+            )
+        else:
+            self.status_msg_var.set(
+                f"置換が完了しました（{replaced_files}ファイル更新 / {skipped_zero_files}ファイル未書き込み）"
+            )
+            ModernDialog.show_success(
+                self.root,
+                "一括置換完了",
+                f"一括置換が完了しました。\n\n"
+                f"・置換完了ファイル数: {replaced_files} 件\n"
+                f"・合計置換箇所数: {total_replaced_count} 箇所\n"
+                f"・置換0件のため未書き込み: {skipped_zero_files} 件\n"
+                f"・{self._get_date_mode_summary()}{error_note}",
+            )
+
+
+if __name__ == "__main__":
+    enable_high_dpi_and_modern_window()
+    main_root = tk.Tk()
+    app = MultiTextReplacerApp(main_root)
+    main_root.mainloop()

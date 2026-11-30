@@ -1,0 +1,24 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Build / packaging artifacts & binaries
+build/
+dist/
+*.spec
+*.egg-info/
+*.exe
+
+# Local settings, history, presets, and backups
+setting/*.db
+setting/*.json
+backups/
+mtr_bk_*/
+
+# Local logs and temporary files
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
