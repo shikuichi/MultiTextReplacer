@@ -1,5 +1,5 @@
 # Application: MultiTextReplacer - 複数行テキスト一括置換
-# Version: 1.0.0.0
+# Version: 1.0.0.1
 # Copyright (c) 2016-2026 しくいちの散歩道
 # License: GNU General Public License v3 (GNUv3)
 # Repository: https://github.com/shikuichi/MultiTextReplacer
@@ -17,6 +17,7 @@ import fnmatch
 import json
 import math
 import os
+from pathlib import Path
 import re
 import shlex
 import shutil
@@ -27,6 +28,8 @@ import tempfile
 import threading
 import tkinter as tk
 from tkinter import filedialog, ttk
+
+APP_VERSION = "1.0.0.1"
 
 # File timestamp restoration attributes
 _FILE_WRITE_ATTRIBUTES = 0x0100
@@ -195,8 +198,80 @@ def is_temp_path(path: str) -> bool:
     return False
 
 
+def is_protected_install_dir(dir_path: str) -> bool:
+    """Program Files 等の保護領域に設置されているか判定"""
+    if not dir_path:
+        return False
+    try:
+        abs_p = os.path.normcase(os.path.realpath(os.path.abspath(dir_path)))
+        protected_roots: set[str] = set()
+        for env_key in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "windir", "SystemRoot"):
+            env_val = os.environ.get(env_key, "").strip()
+            if env_val:
+                protected_roots.add(os.path.normcase(os.path.realpath(os.path.abspath(env_val))))
+        for fallback_root in (r"C:\Program Files", r"C:\Program Files (x86)", r"C:\Windows"):
+            protected_roots.add(os.path.normcase(os.path.realpath(os.path.abspath(fallback_root))))
+
+        for root in protected_roots:
+            if not root:
+                continue
+            try:
+                if os.path.commonpath([root, abs_p]) == root:
+                    return True
+            except ValueError:
+                continue
+    except OSError:
+        return True
+    return False
+
+
+def get_user_app_data_dir() -> str:
+    """ユーザー領域のアプリデータルートを返す"""
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app_data and not is_temp_path(local_app_data):
+        return os.path.normpath(os.path.join(local_app_data, "MultiTextReplacer"))
+    return os.path.normpath(os.path.join(str(Path.home()), ".multitext_replacer"))
+
+
+def get_user_settings_dir() -> str:
+    """ユーザー領域の設定フォルダを返す"""
+    return os.path.normpath(os.path.join(get_user_app_data_dir(), _DEFAULT_SETTING_DIRNAME))
+
+
+def get_user_backup_dir() -> str:
+    """ユーザー領域の既定バックアップフォルダを返す"""
+    return os.path.normpath(os.path.join(get_user_app_data_dir(), "backups"))
+
+
+def is_dir_writable(dir_path: str) -> bool:
+    """指定ディレクトリを作成・書き込み可能かテストする"""
+    if not dir_path:
+        return False
+    try:
+        os.makedirs(dir_path, exist_ok=True)
+        test_name = f".mtr_wtest_{os.getpid()}_{threading.get_ident()}.tmp"
+        test_file = os.path.join(dir_path, test_name)
+        with open(test_file, "w", encoding="utf-8") as f:
+            f.write("ok")
+        os.remove(test_file)
+        return True
+    except OSError:
+        return False
+
+
+def is_restricted_write_location(app_base_dir: str) -> bool:
+    """書き込みが制限されそうな設置場所か判定"""
+    if is_protected_install_dir(app_base_dir):
+        return True
+    if not is_dir_writable(app_base_dir):
+        return True
+    if not is_dir_writable(os.path.join(app_base_dir, _DEFAULT_SETTING_DIRNAME)):
+        return True
+    return False
+
+
 def load_merged_syntax_specs(ext_file_path: str | None) -> tuple[dict[str, dict], str | None]:
-    """内蔵の10言語定義と外部JSON定義ファイルを統合して返す"""
+    """内蔵の10言語定義と外部JSON定義ファイルを統合して返す（重複・優先度競合を抑制）"""
     merged = copy.deepcopy(CUSTOM_SYNTAX_SPECS)
     raw_path = (ext_file_path or "").strip()
     if not raw_path:
@@ -221,7 +296,8 @@ def load_merged_syntax_specs(ext_file_path: str | None) -> tuple[dict[str, dict]
         if not isinstance(rules_raw, list):
             continue
         valid_rules: list[dict] = []
-        for rule in rules_raw:
+        seen_names: set[str] = set()
+        for idx, rule in enumerate(rules_raw):
             if not isinstance(rule, dict):
                 continue
             pat = rule.get("pattern")
@@ -233,6 +309,11 @@ def load_merged_syntax_specs(ext_file_path: str | None) -> tuple[dict[str, dict]
             except re.error:
                 continue
             cleaned_rule = dict(rule)
+            base_name = name.strip()
+            if base_name in seen_names:
+                base_name = f"{base_name}_ext_{idx}"
+            seen_names.add(base_name)
+            cleaned_rule["name"] = base_name
             valid_rules.append(cleaned_rule)
 
         label = spec_val.get("label")
@@ -241,7 +322,20 @@ def load_merged_syntax_specs(ext_file_path: str | None) -> tuple[dict[str, dict]
 
         if lang_key in merged and spec_val.get("append", False):
             merged[lang_key]["label"] = label
-            merged[lang_key]["rules"].extend(valid_rules)
+            existing_names = {r.get("name") for r in merged[lang_key]["rules"]}
+            existing_pats = {r.get("pattern") for r in merged[lang_key]["rules"]}
+            for r_item in valid_rules:
+                if r_item.get("pattern") in existing_pats:
+                    continue
+                if r_item["name"] in existing_names:
+                    r_item["name"] = f"ext_{r_item['name']}"
+                existing_names.add(r_item["name"])
+                existing_pats.add(r_item.get("pattern"))
+            prepend = bool(spec_val.get("prepend", False))
+            if prepend:
+                merged[lang_key]["rules"] = valid_rules + merged[lang_key]["rules"]
+            else:
+                merged[lang_key]["rules"].extend(valid_rules)
         else:
             merged[lang_key] = {
                 "label": label,
@@ -1962,7 +2056,6 @@ class ModernDialog(tk.Toplevel):
         parent.wait_window(dlg)
         return dlg.result
 
-
 class MultiTextReplacerApp:
     BG_APP = "#f3f5f9"
     BG_CARD = "#ffffff"
@@ -2050,15 +2143,19 @@ class MultiTextReplacerApp:
         self.app_base_dir = resolve_app_base_dir()
         self._apply_app_icon()
 
-        self.default_settings_dir = os.path.normpath(
-            os.path.join(self.app_base_dir, _DEFAULT_SETTING_DIRNAME)
+        self.uses_user_settings_dir = is_restricted_write_location(self.app_base_dir)
+        self.default_settings_dir = (
+            get_user_settings_dir()
+            if self.uses_user_settings_dir
+            else os.path.normpath(os.path.join(self.app_base_dir, _DEFAULT_SETTING_DIRNAME))
         )
         self.storage_locator_path = os.path.normpath(
-            os.path.join(self.default_settings_dir, _LOCATOR_FILENAME)
+            os.path.join(get_user_settings_dir(), _LOCATOR_FILENAME)
         )
 
         self.storage_consent_granted = False
         self.is_first_run = False
+        self._json_store_corrupted = False
         self.storage_format = self.DEFAULT_STORAGE_FORMAT
         self.custom_storage_path = self.DEFAULT_CUSTOM_STORAGE_PATH
         self.storage_path = self._default_file_for_format(self.storage_format)
@@ -2130,12 +2227,26 @@ class MultiTextReplacerApp:
 
         self._is_loading_ui = False
         self._apply_app_icon()
-        self.root.after(200, self._apply_app_icon)
+        self._safe_ui_after(200, self._apply_app_icon)
         self.root.protocol("WM_DELETE_WINDOW", self.on_exit)
         self.root.bind(
-            lambda _e: self.root.after_idle(self._apply_app_icon),
+            lambda _e: self._safe_ui_after(0, self._apply_app_icon),
             add="+",
         )
+
+    def _is_ui_alive(self) -> bool:
+        try:
+            return bool(self.root and self.root.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def _safe_ui_after(self, delay_ms: int, callback, *args):
+        if not self._is_ui_alive():
+            return None
+        try:
+            return self.root.after(delay_ms, callback, *args)
+        except tk.TclError:
+            return None
 
     def _sanitize_storage_path(self, path_str: str) -> str:
         """テンポラリ領域のパスを除外し、問題なければ正規化したパスを返す"""
@@ -2165,6 +2276,8 @@ class MultiTextReplacerApp:
         return None
 
     def _apply_app_icon(self):
+        if not self._is_ui_alive():
+            return
         icon_path = self._resolve_app_icon_path()
         if not icon_path:
             return
@@ -2202,7 +2315,10 @@ class MultiTextReplacerApp:
             return self._default_file_for_format(fmt_clean, self.default_settings_dir)
 
         if not os.path.isabs(raw):
-            norm = os.path.normpath(os.path.join(self.app_base_dir, raw))
+            base_for_rel = (
+                get_user_settings_dir() if self.uses_user_settings_dir else self.app_base_dir
+            )
+            norm = os.path.normpath(os.path.join(base_for_rel, raw))
         else:
             norm = os.path.normpath(raw)
 
@@ -2220,23 +2336,28 @@ class MultiTextReplacerApp:
         return os.path.normpath(norm + desired_ext)
 
     def _read_storage_locator(self) -> tuple[str | None, str | None, str]:
-        if not os.path.isfile(self.storage_locator_path):
-            return None, None, ""
-        try:
-            with sqlite3.connect(self.storage_locator_path) as conn:
-                rows = dict(conn.execute("SELECT key, value FROM locator").fetchall())
-            fmt_raw = rows.get("storage_format")
-            cpath = self._sanitize_storage_path(rows.get("custom_storage_path", ""))
-            spath_raw = self._sanitize_storage_path(rows.get("storage_path", ""))
-            if fmt_raw:
-                fmt_clean = self._normalize_storage_format(fmt_raw)
-                resolved = self._resolve_storage_file_path(fmt_clean, cpath or spath_raw)
-                if os.path.isfile(resolved) and not is_temp_path(resolved):
-                    return fmt_clean, resolved, cpath
-                if spath_raw and os.path.isfile(spath_raw) and not is_temp_path(spath_raw):
-                    return fmt_clean, os.path.normpath(spath_raw), cpath
-        except sqlite3.Error:
-            pass
+        candidate_locators = [
+            self.storage_locator_path,
+            os.path.normpath(os.path.join(self.default_settings_dir, _LOCATOR_FILENAME)),
+        ]
+        for loc_path in dict.fromkeys(candidate_locators):
+            if not os.path.isfile(loc_path):
+                continue
+            try:
+                with sqlite3.connect(loc_path) as conn:
+                    rows = dict(conn.execute("SELECT key, value FROM locator").fetchall())
+                fmt_raw = rows.get("storage_format")
+                cpath = self._sanitize_storage_path(rows.get("custom_storage_path", ""))
+                spath_raw = self._sanitize_storage_path(rows.get("storage_path", ""))
+                if fmt_raw:
+                    fmt_clean = self._normalize_storage_format(fmt_raw)
+                    resolved = self._resolve_storage_file_path(fmt_clean, cpath or spath_raw)
+                    if os.path.isfile(resolved) and not is_temp_path(resolved):
+                        return fmt_clean, resolved, cpath
+                    if spath_raw and os.path.isfile(spath_raw) and not is_temp_path(spath_raw):
+                        return fmt_clean, os.path.normpath(spath_raw), cpath
+            except sqlite3.Error:
+                continue
         return None, None, ""
 
     def _write_storage_locator(self):
@@ -2261,7 +2382,7 @@ class MultiTextReplacerApp:
                     ],
                 )
                 conn.commit()
-        except sqlite3.Error:
+        except (OSError, sqlite3.Error):
             pass
 
     def _detect_existing_storage(self):
@@ -2274,13 +2395,61 @@ class MultiTextReplacerApp:
                 return "json", default_json, loc_custom
             return loc_fmt, loc_path, loc_custom
 
-        default_json = self._default_file_for_format("json", self.default_settings_dir)
-        default_db = self._default_file_for_format("db", self.default_settings_dir)
-        if os.path.isfile(default_json):
-            return "json", default_json, ""
-        if os.path.isfile(default_db):
-            return "db", default_db, ""
+        search_dirs = list(
+            dict.fromkeys([self.default_settings_dir, get_user_settings_dir()])
+        )
+        for s_dir in search_dirs:
+            default_json = self._default_file_for_format("json", s_dir)
+            default_db = self._default_file_for_format("db", s_dir)
+            if os.path.isfile(default_json):
+                return "json", default_json, ""
+            if os.path.isfile(default_db):
+                return "db", default_db, ""
         return None, None, ""
+
+    def _fallback_storage_to_user_or_memory(
+        self, failed_path: str, reason: str, snapshot: dict | None = None
+    ) -> bool:
+        """保存失敗時にユーザー領域へ退避するか尋ね、不可・拒否ならメモリ動作へ切り替える"""
+        user_dir = get_user_settings_dir()
+        user_file = self._default_file_for_format(self.storage_format, user_dir)
+        same_as_user = os.path.normcase(os.path.abspath(failed_path)) == os.path.normcase(
+            os.path.abspath(user_file)
+        )
+
+        if not same_as_user:
+            use_user = ModernDialog.ask_yes_no(
+                self.root,
+                "保存先の切り替え確認",
+                f"設定ファイルを保存できませんでした（{reason}）。\n"
+                f"対象パス:\n{failed_path}\n\n"
+                f"ユーザー領域に保存先を切り替えますか？\n"
+                f"切替先:\n{user_file}",
+                confirm_text="ユーザー領域に保存",
+                cancel_text="メモリのみで続行",
+            )
+            if use_user:
+                self.default_settings_dir = user_dir
+                self.uses_user_settings_dir = True
+                self.custom_storage_path = ""
+                self.storage_path = user_file
+                try:
+                    self._ensure_storage_initialized(allow_fallback=False)
+                    if snapshot:
+                        self._import_store_snapshot(snapshot)
+                    self._write_storage_locator()
+                    return True
+                except OSError as exc2:
+                    ModernDialog.show_warning(
+                        self.root,
+                        "保存先切替エラー",
+                        f"ユーザー領域への保存にも失敗しました。\nメモリ上のみで動作を継続します。\n\n{exc2}",
+                    )
+
+        self.storage_consent_granted = False
+        if snapshot:
+            self._mem_settings = dict(snapshot.get("settings", {}))
+        return False
 
     def _init_storage_with_consent(self):
         found_fmt, found_path, found_custom = self._detect_existing_storage()
@@ -2290,8 +2459,8 @@ class MultiTextReplacerApp:
             self.custom_storage_path = found_custom
             self.storage_consent_granted = True
             self.is_first_run = False
-            self._ensure_storage_initialized()
-            self._write_storage_locator()
+            if self._ensure_storage_initialized():
+                self._write_storage_locator()
             return
 
         self.is_first_run = True
@@ -2301,43 +2470,52 @@ class MultiTextReplacerApp:
             self.storage_format, self.default_settings_dir
         )
 
+        location_note = (
+            "※ 設置先フォルダは書き込みが制限される領域のため、既定でユーザー領域を使用します。\n"
+            if self.uses_user_settings_dir
+            else ""
+        )
         agreed = ModernDialog.ask_yes_no(
             self.root,
             "設定ファイルの作成確認",
             "初回起動のため、設定やプリセットを保存するファイルを作成しますか？\n\n"
             f"・既定の保存先: {self.default_settings_dir}\n"
             "・保存形式: .db（設定画面から任意パス・.json へ変更可能）\n"
+            f"{location_note}"
             "※「作成しない」を選んでもアプリは利用できます（設定は終了時に破棄されます）。",
             confirm_text="作成する",
             cancel_text="作成しない",
         )
         self.storage_consent_granted = bool(agreed)
         if self.storage_consent_granted:
-            self._ensure_storage_initialized()
-            self._set_settings_bulk(
-                {
-                    "auto_save_texts": "1",
-                    "auto_save_layout": "1",
-                }
-            )
-            self._write_storage_locator()
+            if self._ensure_storage_initialized():
+                self._set_settings_bulk(
+                    {
+                        "auto_save_texts": "1",
+                        "auto_save_layout": "1",
+                    }
+                )
+                self._write_storage_locator()
 
-    def _ensure_storage_initialized(self):
+    def _ensure_storage_initialized(self, allow_fallback: bool = True) -> bool:
         if not self.storage_consent_granted:
-            return
+            return False
         self.storage_format = self._normalize_storage_format(self.storage_format)
         if is_temp_path(self.storage_path):
             self.storage_path = self._default_file_for_format(
                 self.storage_format, self.default_settings_dir
             )
         parent = os.path.dirname(self.storage_path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        if self.storage_format == "json":
-            if not os.path.isfile(self.storage_path):
-                self._write_json_store({"settings": {}, "history": {}, "presets": {}})
-        else:
-            try:
+        try:
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            if self.storage_format == "json":
+                if not os.path.isfile(self.storage_path):
+                    self._write_json_store(
+                        {"settings": {}, "history": {}, "presets": {}},
+                        allow_fallback=False,
+                    )
+            else:
                 with sqlite3.connect(self.storage_path) as conn:
                     conn.execute("PRAGMA journal_mode=WAL")
                     conn.execute(
@@ -2377,12 +2555,22 @@ class MultiTextReplacerApp:
                             "ALTER TABLE presets ADD COLUMN preserve_atime TEXT NOT NULL DEFAULT '0'"
                         )
                     conn.commit()
-            except sqlite3.Error as exc:
-                ModernDialog.show_error(
-                    self.root,
-                    "データベース初期化エラー",
-                    f"設定データベースの初期化に失敗しました:\n{self.storage_path}\n\n{exc}",
-                )
+            return True
+        except (OSError, sqlite3.Error) as exc:
+            if not allow_fallback:
+                raise
+            return self._fallback_storage_to_user_or_memory(self.storage_path, str(exc))
+
+    def _quarantine_corrupt_json_file(self, filepath: str) -> str | None:
+        if not os.path.isfile(filepath):
+            return None
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        quarantine_path = f"{filepath}.corrupt_{stamp}"
+        try:
+            shutil.copy2(filepath, quarantine_path)
+            return quarantine_path
+        except OSError:
+            return None
 
     def _read_json_store(self) -> dict:
         if not os.path.isfile(self.storage_path):
@@ -2391,6 +2579,7 @@ class MultiTextReplacerApp:
             with open(self.storage_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict):
+                self._json_store_corrupted = False
                 return {
                     "settings": data.get("settings", {}) if isinstance(data.get("settings"), dict) else {},
                     "history": data.get("history", {}) if isinstance(data.get("history"), dict) else {},
@@ -2398,18 +2587,41 @@ class MultiTextReplacerApp:
                 }
         except Exception:
             pass
+
+        if not self._json_store_corrupted:
+            self._json_store_corrupted = True
+            q_path = self._quarantine_corrupt_json_file(self.storage_path)
+            q_note = f"\n破損ファイルの退避先:\n{q_path}" if q_path else ""
+            if self._is_ui_alive():
+                ModernDialog.show_warning(
+                    self.root,
+                    "JSON設定ファイル破損の警告",
+                    f"JSON設定ファイルの読み込みに失敗しました。\n"
+                    f"既存データの消失を防ぐため、破損ファイルへの自動上書きを停止しました。\n"
+                    f"対象:\n{self.storage_path}{q_note}",
+                )
         return {"settings": {}, "history": {}, "presets": {}}
 
-    def _write_json_store(self, payload: dict):
+    def _write_json_store(self, payload: dict, allow_fallback: bool = True) -> bool:
         if not self.storage_consent_granted:
-            return
+            return False
         if is_temp_path(self.storage_path):
-            return
+            return False
+        if self._json_store_corrupted:
+            return False
         parent = os.path.dirname(self.storage_path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        with open(self.storage_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
+        try:
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(self.storage_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+            return True
+        except OSError as exc:
+            if not allow_fallback:
+                raise
+            return self._fallback_storage_to_user_or_memory(
+                self.storage_path, str(exc), snapshot=payload
+            )
 
     def _export_current_store_snapshot(self) -> dict:
         settings_out: dict[str, str] = {}
@@ -2449,16 +2661,55 @@ class MultiTextReplacerApp:
             pass
         return {"settings": settings_out, "history": history_out, "presets": presets_out}
 
+    def _verify_store_integrity(
+        self, fmt: str, filepath: str, expected_snapshot: dict | None = None
+    ) -> bool:
+        if not os.path.isfile(filepath) or os.path.getsize(filepath) <= 0:
+            return False
+        if fmt == "json":
+            try:
+                with open(filepath, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                return isinstance(loaded, dict) and all(
+                    k in loaded for k in ("settings", "history", "presets")
+                )
+            except Exception:
+                return False
+        try:
+            with sqlite3.connect(filepath) as conn:
+                chk = conn.execute("PRAGMA integrity_check").fetchone()
+                if not chk or str(chk[0]).lower() != "ok":
+                    return False
+                tables = {
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+                if not {"settings", "history", "presets"}.issubset(tables):
+                    return False
+                if expected_snapshot:
+                    exp_s_cnt = len(expected_snapshot.get("settings", {}))
+                    cur_s_cnt = conn.execute("SELECT COUNT(*) FROM settings").fetchone()[0]
+                    if exp_s_cnt > 0 and cur_s_cnt == 0:
+                        return False
+            return True
+        except sqlite3.Error:
+            return False
+
     def _import_store_snapshot(self, snapshot: dict):
         if not self.storage_consent_granted:
             self._mem_settings = dict(snapshot.get("settings", {}))
             return
 
         if self.storage_format == "json":
+            if self._json_store_corrupted:
+                return
             self._write_json_store(snapshot)
             return
 
-        self._ensure_storage_initialized()
+        if not self._ensure_storage_initialized():
+            return
         try:
             with sqlite3.connect(self.storage_path) as conn:
                 for k, v in snapshot.get("settings", {}).items():
@@ -2486,8 +2737,8 @@ class MultiTextReplacerApp:
                         ),
                     )
                 conn.commit()
-        except sqlite3.Error:
-            pass
+        except (OSError, sqlite3.Error) as exc:
+            self._fallback_storage_to_user_or_memory(self.storage_path, str(exc), snapshot=snapshot)
 
     def _apply_storage_change(self, new_fmt: str, new_custom_path: str) -> bool:
         fmt_clean = self._normalize_storage_format(new_fmt)
@@ -2514,7 +2765,8 @@ class MultiTextReplacerApp:
             self.storage_format = fmt_clean
             self.custom_storage_path = raw_path
             self.storage_path = target_path
-            self._ensure_storage_initialized()
+            if not self._ensure_storage_initialized():
+                return False
             self._import_store_snapshot(snap)
             self._set_settings_bulk(
                 {
@@ -2526,7 +2778,8 @@ class MultiTextReplacerApp:
             return True
 
         if same_fmt and same_path and raw_path == self.custom_storage_path:
-            self._ensure_storage_initialized()
+            if not self._ensure_storage_initialized():
+                return False
             self._write_storage_locator()
             return True
 
@@ -2548,11 +2801,15 @@ class MultiTextReplacerApp:
             return False
 
         old_storage_path = self.storage_path
+        old_fmt = self.storage_format
         snap = self._export_current_store_snapshot()
         self.storage_format = fmt_clean
         self.custom_storage_path = raw_path
         self.storage_path = target_path
-        self._ensure_storage_initialized()
+        if fmt_clean == "json":
+            self._json_store_corrupted = False
+        if not self._ensure_storage_initialized():
+            return False
         self._import_store_snapshot(snap)
         self._write_storage_locator()
         self._set_settings_bulk(
@@ -2562,11 +2819,19 @@ class MultiTextReplacerApp:
             }
         )
 
-        if old_storage_path and os.path.normcase(os.path.abspath(old_storage_path)) != os.path.normcase(
-            os.path.abspath(self.storage_path)
+        if (
+            old_storage_path
+            and os.path.normcase(os.path.abspath(old_storage_path))
+            != os.path.normcase(os.path.abspath(self.storage_path))
+            and self._verify_store_integrity(self.storage_format, self.storage_path, snap)
         ):
             try:
                 if os.path.isfile(old_storage_path):
+                    bak_old = f"{old_storage_path}.migrated_bak"
+                    try:
+                        shutil.copy2(old_storage_path, bak_old)
+                    except OSError:
+                        pass
                     os.remove(old_storage_path)
                 for suffix in ("-wal", "-shm"):
                     sidecar = old_storage_path + suffix
@@ -2574,6 +2839,8 @@ class MultiTextReplacerApp:
                         os.remove(sidecar)
             except OSError:
                 pass
+        elif old_fmt == "json" and self._json_store_corrupted:
+            pass
 
         return True
 
@@ -2776,12 +3043,15 @@ class MultiTextReplacerApp:
                 pass
 
         self._apply_app_icon()
-        self.root.after(200, self._restore_sashes_and_columns)
+        self._safe_ui_after(200, self._restore_sashes_and_columns)
 
     def _restore_sashes_and_columns(self):
-        if not self.root.winfo_exists():
+        if not self._is_ui_alive():
             return
-        self.root.update_idletasks()
+        try:
+            self.root.update_idletasks()
+        except tk.TclError:
+            return
         self._apply_saved_column_widths()
         self._auto_fit_column_widths()
         self._update_column_dividers()
@@ -2797,7 +3067,7 @@ class MultiTextReplacerApp:
                     pass
 
         self._apply_auto_sizer("equal", force=True)
-        self.root.after_idle(self._apply_app_icon)
+        self._safe_ui_after(0, self._apply_app_icon)
 
     def _get_setting(self, key: str, default: str = "") -> str:
         if not self.storage_consent_granted:
@@ -2826,13 +3096,16 @@ class MultiTextReplacerApp:
             return
 
         if self.storage_format == "json":
+            if self._json_store_corrupted:
+                return
             store = self._read_json_store()
             for k, v in items.items():
                 store["settings"][k] = str(v)
             self._write_json_store(store)
             return
 
-        self._ensure_storage_initialized()
+        if not self._ensure_storage_initialized():
+            return
         try:
             with sqlite3.connect(self.storage_path) as conn:
                 conn.executemany(
@@ -2840,8 +3113,8 @@ class MultiTextReplacerApp:
                     [(k, str(v)) for k, v in items.items()],
                 )
                 conn.commit()
-        except sqlite3.Error:
-            pass
+        except (OSError, sqlite3.Error) as exc:
+            self._fallback_storage_to_user_or_memory(self.storage_path, str(exc))
 
     def _add_history(self, category: str, item: str, limit: int | None = None, strip_ws: bool = True):
         max_items = max(1, limit if limit is not None else self.history_limit)
@@ -2861,6 +3134,8 @@ class MultiTextReplacerApp:
             return
 
         if self.storage_format == "json":
+            if self._json_store_corrupted:
+                return
             store = self._read_json_store()
             cat_rows = [
                 ent for ent in store["history"].get(category, []) if str(ent.get("item", "")) != val
@@ -2871,7 +3146,8 @@ class MultiTextReplacerApp:
             self._write_json_store(store)
             return
 
-        self._ensure_storage_initialized()
+        if not self._ensure_storage_initialized():
+            return
         try:
             with sqlite3.connect(self.storage_path) as conn:
                 conn.execute(
@@ -2889,8 +3165,8 @@ class MultiTextReplacerApp:
                     (category, category, max_items),
                 )
                 conn.commit()
-        except sqlite3.Error:
-            pass
+        except (OSError, sqlite3.Error) as exc:
+            self._fallback_storage_to_user_or_memory(self.storage_path, str(exc))
 
     def _get_history(self, category: str, limit: int | None = None) -> list[str]:
         max_items = max(1, limit if limit is not None else self.history_limit)
@@ -2965,22 +3241,28 @@ class MultiTextReplacerApp:
             return
 
         if self.storage_format == "json":
+            if self._json_store_corrupted:
+                return
             store = self._read_json_store()
             store["presets"][name] = dict(self._mem_presets[name])
             self._write_json_store(store)
             return
 
-        self._ensure_storage_initialized()
-        with sqlite3.connect(self.storage_path) as conn:
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO presets
-                (name, before_text, after_text, preserve_dates, preserve_mtime, preserve_ctime, preserve_atime, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (name, before_str, after_str, pd_val, pm_val, pc_val, pa_val, now_ts),
-            )
-            conn.commit()
+        if not self._ensure_storage_initialized():
+            return
+        try:
+            with sqlite3.connect(self.storage_path) as conn:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO presets
+                    (name, before_text, after_text, preserve_dates, preserve_mtime, preserve_ctime, preserve_atime, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (name, before_str, after_str, pd_val, pm_val, pc_val, pa_val, now_ts),
+                )
+                conn.commit()
+        except (OSError, sqlite3.Error) as exc:
+            self._fallback_storage_to_user_or_memory(self.storage_path, str(exc))
 
     def _get_presets(self) -> list[dict]:
         if not self.storage_consent_granted:
@@ -3046,6 +3328,8 @@ class MultiTextReplacerApp:
             return
 
         if self.storage_format == "json":
+            if self._json_store_corrupted:
+                return
             store = self._read_json_store()
             store["presets"].pop(name, None)
             self._write_json_store(store)
@@ -3066,12 +3350,15 @@ class MultiTextReplacerApp:
                 pass
 
     def _auto_fit_column_widths(self):
-        if not hasattr(self, "tree"):
+        if not hasattr(self, "tree") or not self._is_ui_alive():
             return
-        self.tree.update_idletasks()
-        avail_w = self.tree.winfo_width()
-        if avail_w < 120:
-            avail_w = max(520, self.root.winfo_width() - 320)
+        try:
+            self.tree.update_idletasks()
+            avail_w = self.tree.winfo_width()
+            if avail_w < 120:
+                avail_w = max(520, self.root.winfo_width() - 320)
+        except tk.TclError:
+            return
 
         check_w = self.DEFAULT_COL_WIDTH_CHECK
         try:
@@ -3140,15 +3427,21 @@ class MultiTextReplacerApp:
         if self._is_loading_ui or not self.auto_save_texts_var.get():
             return
         if self._text_save_after_id is not None:
-            self.root.after_cancel(self._text_save_after_id)
-        self._text_save_after_id = self.root.after(450, self._save_texts_now)
+            try:
+                self.root.after_cancel(self._text_save_after_id)
+            except tk.TclError:
+                pass
+        self._text_save_after_id = self._safe_ui_after(450, self._save_texts_now)
 
     def _save_texts_now(self):
         self._text_save_after_id = None
-        if not self.auto_save_texts_var.get():
+        if not self.auto_save_texts_var.get() or not self._is_ui_alive():
             return
-        before_val = self.before_text.get("1.0", "end-1c")
-        after_val = self.after_text.get("1.0", "end-1c")
+        try:
+            before_val = self.before_text.get("1.0", "end-1c")
+            after_val = self.after_text.get("1.0", "end-1c")
+        except tk.TclError:
+            return
         self._set_settings_bulk(
             {
                 "before_text": before_val,
@@ -3160,11 +3453,16 @@ class MultiTextReplacerApp:
         if self._is_loading_ui:
             return
         if self._layout_save_after_id is not None:
-            self.root.after_cancel(self._layout_save_after_id)
-        self._layout_save_after_id = self.root.after(500, self._save_all_ui_state_now)
+            try:
+                self.root.after_cancel(self._layout_save_after_id)
+            except tk.TclError:
+                pass
+        self._layout_save_after_id = self._safe_ui_after(500, self._save_all_ui_state_now)
 
     def _save_all_ui_state_now(self):
         self._layout_save_after_id = None
+        if not self._is_ui_alive():
+            return
         safe_custom_path = self._sanitize_storage_path(self.custom_storage_path)
         safe_backup_dir = "" if is_temp_path(self.backup_dir_path) else self.backup_dir_path
         safe_syn_ext = "" if is_temp_path(self.syntax_ext_file_path) else self.syntax_ext_file_path
@@ -3172,6 +3470,13 @@ class MultiTextReplacerApp:
 
         eff_m, eff_c, eff_a = self._get_effective_date_flags()
         dates_enabled = bool(self.preserve_dates_var.get() and (eff_m or eff_c or eff_a))
+
+        try:
+            b_txt = self.before_text.get("1.0", "end-1c")
+            a_txt = self.after_text.get("1.0", "end-1c")
+        except tk.TclError:
+            b_txt = ""
+            a_txt = ""
 
         data: dict[str, str] = {
             "storage_format": self.storage_format,
@@ -3199,8 +3504,8 @@ class MultiTextReplacerApp:
         }
 
         if self.auto_save_texts_var.get():
-            data["before_text"] = self.before_text.get("1.0", "end-1c")
-            data["after_text"] = self.after_text.get("1.0", "end-1c")
+            data["before_text"] = b_txt
+            data["after_text"] = a_txt
 
         if self.auto_save_layout_var.get():
             data.update(
@@ -3539,14 +3844,14 @@ class MultiTextReplacerApp:
                 self.root.after_cancel(self._highlight_after_ids[key])
             except tk.TclError:
                 pass
-        self._highlight_after_ids[key] = self.root.after(
+        self._highlight_after_ids[key] = self._safe_ui_after(
             80, lambda: self._apply_text_decorations(key, widget)
         )
 
     def _apply_text_decorations(self, key: str, widget: tk.Text):
         self._highlight_after_ids.pop(key, None)
         try:
-            if not widget.winfo_exists():
+            if not self._is_ui_alive() or not widget.winfo_exists():
                 return
             self._apply_syntax_highlight_to_text(widget)
             self._apply_graphical_glyphs_to_text(widget)
@@ -4109,12 +4414,15 @@ class MultiTextReplacerApp:
             return
         self._draw_pulse_frame(active=True)
         self.anim_phase += 0.35
-        self.anim_after_id = self.root.after(45, self._animate_loader)
+        self.anim_after_id = self._safe_ui_after(45, self._animate_loader)
 
     def _stop_loader(self):
         self.is_loading_anim = False
         if self.anim_after_id is not None:
-            self.root.after_cancel(self.anim_after_id)
+            try:
+                self.root.after_cancel(self.anim_after_id)
+            except tk.TclError:
+                pass
             self.anim_after_id = None
         self._draw_pulse_frame(active=False)
 
@@ -4374,7 +4682,7 @@ class MultiTextReplacerApp:
         self.tree.bind("<Double-1>", self._on_tree_double_click)
         self.tree.bind("<Button-3>", self._on_tree_right_click)
         self.tree.bind("<Configure>", self._on_tree_geometry_changed)
-        self.tree.bind("<B1-Motion>", lambda e: self.root.after_idle(self._update_column_dividers))
+        self.tree.bind("<B1-Motion>", lambda e: self._safe_ui_after(0, self._update_column_dividers))
         self.tree.bind("<ButtonRelease-1>", self._on_tree_button_release)
         self.tree.bind("<FocusIn>", lambda _e: self.tree_outer_field.set_focus(True), add="+")
         self.tree.bind("<FocusOut>", lambda _e: self.tree_outer_field.set_focus(False), add="+")
@@ -4425,11 +4733,11 @@ class MultiTextReplacerApp:
         if last_w is None or abs(event.width - last_w) >= 4:
             self._last_tree_width = event.width
             self._auto_fit_column_widths()
-        self.root.after_idle(self._update_column_dividers)
+        self._safe_ui_after(0, self._update_column_dividers)
         self._schedule_save_layout()
 
     def _on_tree_button_release(self, _event):
-        self.root.after_idle(self._update_column_dividers)
+        self._safe_ui_after(0, self._update_column_dividers)
         self._schedule_save_layout()
 
     def _create_scrolled_text(
@@ -4486,21 +4794,24 @@ class MultiTextReplacerApp:
             self._auto_fit_column_widths()
         else:
             self._apply_saved_column_widths()
-        self.root.after_idle(self._update_column_dividers)
+        self._safe_ui_after(0, self._update_column_dividers)
 
     def reset_column_widths(self):
         self._auto_fit_column_widths()
         for cid, w_val in self.saved_col_widths.items():
             self._set_setting(f"col_width_{cid}", str(w_val))
-        self.root.after_idle(self._update_column_dividers)
+        self._safe_ui_after(0, self._update_column_dividers)
 
     def _on_tree_xscroll(self, *args):
         self.tree.xview(*args)
-        self.root.after_idle(self._update_column_dividers)
+        self._safe_ui_after(0, self._update_column_dividers)
 
     def _update_column_dividers(self):
         for div in self.col_dividers:
-            div.destroy()
+            try:
+                div.destroy()
+            except tk.TclError:
+                pass
         self.col_dividers.clear()
 
         tree_w = self.tree.winfo_width()
@@ -5057,6 +5368,37 @@ class MultiTextReplacerApp:
 
         self._open_target_file(full_path)
 
+    @staticmethod
+    def _parse_extra_args(raw_args: str) -> tuple[list[str], str | None]:
+        cleaned = (raw_args or "").strip()
+        if not cleaned:
+            return [], None
+        try:
+            tokens = shlex.split(cleaned, posix=False)
+            unquoted = [
+                t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in ('"', "'") else t
+                for t in tokens
+            ]
+            return unquoted, None
+        except ValueError as exc:
+            return cleaned.split(), str(exc)
+
+    def _build_editor_command(
+        self, exe: str, extra_args: str, filepath: str
+    ) -> tuple[list[str], str | None]:
+        parsed_args, parse_err = self._parse_extra_args(extra_args)
+        cmd: list[str] = [exe]
+        replaced_placeholder = False
+        for arg in parsed_args:
+            if "{filepath}" in arg:
+                cmd.append(arg.replace("{filepath}", filepath))
+                replaced_placeholder = True
+            else:
+                cmd.append(arg)
+        if not replaced_placeholder:
+            cmd.append(filepath)
+        return cmd, parse_err
+
     def _open_target_file(self, filepath: str):
         try:
             if self.exec_option_enabled and self.exec_program_path.strip():
@@ -5066,12 +5408,15 @@ class MultiTextReplacerApp:
                         self.root, "エラー", f"指定された外部エディタが見つかりません:\n{exe}"
                     )
                     return
-                extra = (
-                    shlex.split(self.exec_extra_args, posix=False)
-                    if self.exec_extra_args.strip()
-                    else []
-                )
-                subprocess.Popen([exe, *extra, filepath], shell=False)
+                cmd, parse_err = self._build_editor_command(exe, self.exec_extra_args, filepath)
+                if parse_err:
+                    ModernDialog.show_warning(
+                        self.root,
+                        "引数解釈の注意",
+                        f"起動オプション引数の引用符解釈に警告があります（{parse_err}）。\n"
+                        "分割された引数で起動を試みます。",
+                    )
+                subprocess.Popen(cmd, shell=False)
             else:
                 if hasattr(os, "startfile"):
                     os.startfile(filepath)
@@ -5389,6 +5734,7 @@ class MultiTextReplacerApp:
         norm_search = search_str.replace("\r\n", "\n").replace("\r", "\n")
         norm_replace = replace_str.replace("\r\n", "\n").replace("\r", "\n")
         enc_option = self.encoding_var.get()
+        nl_choice = self.newline_var.get()
 
         segments: list[tuple[str, str | None]] = []
         preview_files = 0
@@ -5397,8 +5743,6 @@ class MultiTextReplacerApp:
         for _, info in targets:
             full_path = info["full_path"]
             content, _ = self._read_file_with_encoding(full_path, enc_option)
-            if content is None:
-                content, _ = self._read_file_with_encoding(full_path, "自動判別")
             if content is None:
                 continue
 
@@ -5409,7 +5753,7 @@ class MultiTextReplacerApp:
                 continue
 
             replaced_norm = norm_content.replace(norm_search, norm_replace)
-            final_content = self._apply_target_newline(replaced_norm, original_nl)
+            final_content = self._apply_target_newline(replaced_norm, original_nl, nl_choice)
             if final_content == content:
                 continue
 
@@ -5583,15 +5927,19 @@ class MultiTextReplacerApp:
         raw = "" if is_temp_path(self.backup_dir_path) else self.backup_dir_path.strip()
         if raw:
             if not os.path.isabs(raw):
-                return os.path.normpath(os.path.join(self.app_base_dir, raw))
+                base = get_user_app_data_dir() if self.uses_user_settings_dir else self.app_base_dir
+                return os.path.normpath(os.path.join(base, raw))
             return os.path.normpath(raw)
+        if self.uses_user_settings_dir:
+            return get_user_backup_dir()
         return os.path.normpath(os.path.join(self.app_base_dir, "backups"))
 
     def _is_backup_managed_folder_name(self, folder_name: str) -> bool:
         return folder_name.startswith(_BACKUP_FOLDER_PREFIX)
 
-    def _prune_old_backups(self, backup_root: str):
-        if self.backup_max_gens <= 0 or not os.path.isdir(backup_root):
+    def _prune_old_backups(self, backup_root: str, max_gens: int | None = None):
+        gens = self.backup_max_gens if max_gens is None else max_gens
+        if gens <= 0 or not os.path.isdir(backup_root):
             return
         try:
             managed_dirs: list[str] = []
@@ -5605,14 +5953,14 @@ class MultiTextReplacerApp:
             managed_dirs.sort(
                 key=lambda p: (os.path.getmtime(p), os.path.basename(p)), reverse=True
             )
-            for old_dir in managed_dirs[self.backup_max_gens :]:
+            for old_dir in managed_dirs[gens:]:
                 shutil.rmtree(old_dir, ignore_errors=True)
         except OSError:
             pass
 
     def _compute_backup_relative_path(self, full_path: str, base_root: str | None = None) -> str:
         abs_file = os.path.abspath(full_path)
-        search_root_raw = base_root or self.dir_var.get().strip()
+        search_root_raw = (base_root or "").strip()
         if search_root_raw:
             try:
                 abs_search_root = os.path.abspath(os.path.normpath(search_root_raw))
@@ -5629,17 +5977,60 @@ class MultiTextReplacerApp:
         clean_tail = tail.lstrip("/\\")
         return os.path.join(safe_drive, clean_tail) if safe_drive else clean_tail
 
+    def _handle_backup_write_failure(self, failed_dir: str, exc: OSError) -> str | None:
+        """バックアップ作成失敗時にユーザー領域へ退避するか確認し、代替ルートを返す"""
+        user_bk = get_user_backup_dir()
+        same_dir = os.path.normcase(os.path.abspath(failed_dir)) == os.path.normcase(
+            os.path.abspath(user_bk)
+        )
+        if not same_dir and is_dir_writable(user_bk):
+            use_user = ModernDialog.ask_yes_no(
+                self.root,
+                "バックアップ保存先の切替確認",
+                f"バックアップ先への保存に失敗しました（{exc}）。\n"
+                f"指定先:\n{failed_dir}\n\n"
+                f"ユーザー領域のバックアップフォルダへ退避して続行しますか？\n"
+                f"退避先:\n{user_bk}",
+                confirm_text="ユーザー領域に保存",
+                cancel_text="バックアップなしで続行",
+            )
+            if use_user:
+                self.backup_dir_path = user_bk
+                return user_bk
+
+        ModernDialog.show_warning(
+            self.root,
+            "バックアップ未保存の警告",
+            f"バックアップを作成できませんでした（{exc}）。\n"
+            "元ファイルのバックアップなしで置換処理を続行します。",
+        )
+        return None
+
     def _create_backup_if_enabled(
-        self, full_path: str, run_folder_name: str, base_root: str | None = None
-    ):
-        if not self.backup_enabled:
-            return
-        base_backup = self._get_backup_root_dir()
-        dest_root = os.path.join(base_backup, run_folder_name)
+        self,
+        full_path: str,
+        run_folder_name: str,
+        base_root: str | None = None,
+        backup_root_override: str | None = None,
+    ) -> str | None:
+        base_backup = backup_root_override or self._get_backup_root_dir()
         rel_path = self._compute_backup_relative_path(full_path, base_root=base_root)
-        dest_path = os.path.join(dest_root, rel_path)
-        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-        shutil.copy2(full_path, dest_path)
+        try:
+            dest_path = os.path.join(base_backup, run_folder_name, rel_path)
+            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+            shutil.copy2(full_path, dest_path)
+            return base_backup
+        except OSError as exc:
+            fallback_root = self._handle_backup_write_failure(base_backup, exc)
+            if not fallback_root:
+                return None
+            try:
+                dest_path = os.path.join(fallback_root, run_folder_name, rel_path)
+                os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+                shutil.copy2(full_path, dest_path)
+                return fallback_root
+            except OSError:
+                return None
 
     def _write_backup_metadata(
         self,
@@ -5650,48 +6041,80 @@ class MultiTextReplacerApp:
         backed_up_records: list[dict],
         stopped: bool,
         memo: str = "",
+        backup_root_override: str | None = None,
+        filter_text: str = "",
+        exclude_text: str = "",
+        encoding_text: str = "",
+        newline_text: str = "",
+        date_summary: str = "",
+        eff_m: bool = False,
+        eff_c: bool = False,
+        eff_a: bool = False,
     ):
-        if not self.backup_enabled or not backed_up_records:
+        if not backed_up_records:
             return
-        base_backup = self._get_backup_root_dir()
+        base_backup = backup_root_override or self._get_backup_root_dir()
         dest_root = os.path.join(base_backup, run_folder_name)
-        os.makedirs(dest_root, exist_ok=True)
-        info_path = os.path.join(dest_root, "backup_info.txt")
+        try:
+            os.makedirs(dest_root, exist_ok=True)
+            info_path = os.path.join(dest_root, "backup_info.txt")
+            json_meta_path = os.path.join(dest_root, "backup_manifest.json")
 
-        eff_m, eff_c, eff_a = self._get_effective_date_flags()
-        now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        lines = [
-            "=== MultiTextReplacer バックアップ処理情報 ===",
-            f"バックアップフォルダ: {run_folder_name}",
-            f"作成日時: {now_str}",
-            f"メモ: {memo.strip() or '(なし)'}",
-            f"処理状態: {'中断あり' if stopped else '完了'}",
-            f"検索対象フォルダ: {search_root or '(未指定)'}",
-            f"バックアップ保存先: {base_backup}",
-            f"ファイル名フィルタ: {self.filter_var.get()}",
-            f"除外パターン: {self.exclude_var.get()}",
-            f"読み込み文字コード: {self.encoding_var.get()}",
-            f"保存時の改行コード: {self.newline_var.get()}",
-            f"{self._get_date_mode_summary()} (更新日時: {'有効' if eff_m else '無効'}, 作成日時: {'有効' if eff_c else '無効'}, アクセス日時: {'有効' if eff_a else '無効'})",
-            f"バックアップ済みファイル数: {len(backed_up_records)} 件",
-            "",
-            "--- [検索するテキスト] ---",
-            search_str,
-            "",
-            "--- [置き換えるテキスト] ---",
-            replace_str,
-            "",
-            "--- [バックアップファイル一覧（相対パス / 元パス / 置換個数）] ---",
-        ]
-        for rec in backed_up_records:
-            lines.append(
-                f"  - {rec['rel_path']}  <=  {rec['full_path']}  ({rec['count']} 箇所)"
-            )
+            now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            manifest = {
+                "version": APP_VERSION,
+                "folder_name": run_folder_name,
+                "created_at": now_str,
+                "memo": memo.strip(),
+                "stopped": bool(stopped),
+                "search_root": search_root,
+                "backup_root": base_backup,
+                "entries": [
+                    {
+                        "rel_path": rec["rel_path"],
+                        "full_path": rec["full_path"],
+                        "count": rec["count"],
+                    }
+                    for rec in backed_up_records
+                ],
+            }
+            with open(json_meta_path, "w", encoding="utf-8") as jf:
+                json.dump(manifest, jf, ensure_ascii=False, indent=2)
 
-        with open(info_path, "w", encoding="utf-8-sig", newline="\r\n") as f:
-            f.write("\n".join(lines) + "\n")
+            lines = [
+                "=== MultiTextReplacer バックアップ処理情報 ===",
+                f"バックアップフォルダ: {run_folder_name}",
+                f"作成日時: {now_str}",
+                f"メモ: {memo.strip() or '(なし)'}",
+                f"処理状態: {'中断あり' if stopped else '完了'}",
+                f"検索対象フォルダ: {search_root or '(未指定)'}",
+                f"バックアップ保存先: {base_backup}",
+                f"ファイル名フィルタ: {filter_text}",
+                f"除外パターン: {exclude_text}",
+                f"読み込み文字コード: {encoding_text}",
+                f"保存時の改行コード: {newline_text}",
+                f"{date_summary} (更新日時: {'有効' if eff_m else '無効'}, 作成日時: {'有効' if eff_c else '無効'}, アクセス日時: {'有効' if eff_a else '無効'})",
+                f"バックアップ済みファイル数: {len(backed_up_records)} 件",
+                "",
+                "--- [検索するテキスト] ---",
+                search_str,
+                "",
+                "--- [置き換えるテキスト] ---",
+                replace_str,
+                "",
+                "--- [バックアップファイル一覧（相対パス / 元パス / 置換個数）] ---",
+            ]
+            for rec in backed_up_records:
+                lines.append(
+                    f"  - {rec['rel_path']}  <=  {rec['full_path']}  ({rec['count']} 箇所)"
+                )
 
-    def _parse_backup_info(self, info_path: str) -> dict:
+            with open(info_path, "w", encoding="utf-8-sig", newline="\r\n") as f:
+                f.write("\n".join(lines) + "\n")
+        except OSError:
+            pass
+
+    def _parse_backup_info(self, bk_dir: str) -> dict:
         parsed = {
             "created_at": "",
             "memo": "",
@@ -5699,6 +6122,29 @@ class MultiTextReplacerApp:
             "count_text": "",
             "entries": [],
         }
+        manifest_path = os.path.join(bk_dir, "backup_manifest.json")
+        if os.path.isfile(manifest_path):
+            try:
+                with open(manifest_path, "r", encoding="utf-8") as jf:
+                    m_data = json.load(jf)
+                if isinstance(m_data, dict):
+                    parsed["created_at"] = str(m_data.get("created_at", ""))
+                    parsed["memo"] = str(m_data.get("memo", ""))
+                    parsed["search_root"] = str(m_data.get("search_root", ""))
+                    raw_entries = m_data.get("entries", [])
+                    if isinstance(raw_entries, list):
+                        parsed["count_text"] = f"{len(raw_entries)} 件"
+                        for ent in raw_entries:
+                            if isinstance(ent, dict):
+                                rel_p = str(ent.get("rel_path", ""))
+                                orig_p = str(ent.get("full_path", ""))
+                                if rel_p and orig_p:
+                                    parsed["entries"].append((rel_p, orig_p))
+                        return parsed
+            except Exception:
+                pass
+
+        info_path = os.path.join(bk_dir, "backup_info.txt")
         if not os.path.isfile(info_path):
             return parsed
         try:
@@ -5724,13 +6170,13 @@ class MultiTextReplacerApp:
                 body = line.strip()[2:]
                 left_part, right_part = body.split("<=", 1)
                 rel_p = left_part.strip()
-                orig_p = right_part.rsplit("(", 1)[0].strip()
+                orig_p = re.sub(r"\s*\(\d+\s*箇所\)\s*$", "", right_part).strip()
                 if rel_p and orig_p:
                     parsed["entries"].append((rel_p, orig_p))
         return parsed
 
     def _collect_backup_restore_entries(self, bk_dir: str) -> list[tuple[str, str]]:
-        info = self._parse_backup_info(os.path.join(bk_dir, "backup_info.txt"))
+        info = self._parse_backup_info(bk_dir)
         pairs: list[tuple[str, str]] = []
         seen_src: set[str] = set()
 
@@ -5741,15 +6187,15 @@ class MultiTextReplacerApp:
                 seen_src.add(os.path.normcase(os.path.abspath(src_file)))
 
         search_root = info["search_root"] or self.dir_var.get().strip()
+        ignored_meta = {
+            os.path.normcase(os.path.join(bk_dir, "backup_info.txt")),
+            os.path.normcase(os.path.join(bk_dir, "backup_manifest.json")),
+        }
         for r_path, _, f_names in os.walk(bk_dir):
             for fn in f_names:
-                if os.path.normcase(os.path.join(r_path, fn)) == os.path.normcase(
-                    os.path.join(bk_dir, "backup_info.txt")
-                ):
-                    continue
                 src_file = os.path.join(r_path, fn)
                 norm_src = os.path.normcase(os.path.abspath(src_file))
-                if norm_src in seen_src:
+                if norm_src in ignored_meta or norm_src in seen_src:
                     continue
                 rel = os.path.relpath(src_file, bk_dir)
                 if search_root:
@@ -5772,11 +6218,18 @@ class MultiTextReplacerApp:
             return
 
         generations: list[str] = []
-        for d in os.listdir(base_backup):
-            if self._is_backup_managed_folder_name(d):
-                full_d = os.path.join(base_backup, d)
-                if os.path.isdir(full_d):
-                    generations.append(full_d)
+        try:
+            for d in os.listdir(base_backup):
+                if self._is_backup_managed_folder_name(d):
+                    full_d = os.path.join(base_backup, d)
+                    if os.path.isdir(full_d):
+                        generations.append(full_d)
+        except OSError as exc:
+            ModernDialog.show_error(
+                self.root, "読込エラー", f"バックアップ一覧を取得できませんでした:\n{exc}"
+            )
+            return
+
         generations.sort(key=lambda p: (os.path.getmtime(p), os.path.basename(p)), reverse=True)
 
         if not generations:
@@ -5821,7 +6274,7 @@ class MultiTextReplacerApp:
 
         for g_path in generations:
             g_name = os.path.basename(g_path)
-            meta = self._parse_backup_info(os.path.join(g_path, "backup_info.txt"))
+            meta = self._parse_backup_info(g_path)
             dt_str = meta["created_at"] or datetime.datetime.fromtimestamp(
                 os.path.getmtime(g_path)
             ).strftime("%Y-%m-%d %H:%M:%S")
@@ -5966,6 +6419,37 @@ class MultiTextReplacerApp:
                 subprocess.Popen(["open", base_backup])
             else:
                 subprocess.Popen(["xdg-open", base_backup])
+        except OSError as exc:
+            user_bk = get_user_backup_dir()
+            if os.path.normcase(os.path.abspath(base_backup)) != os.path.normcase(
+                os.path.abspath(user_bk)
+            ):
+                if ModernDialog.ask_yes_no(
+                    self.root,
+                    "バックアップフォルダ作成エラー",
+                    f"バックアップフォルダを開けませんでした（{exc}）。\n\n"
+                    f"ユーザー領域のバックアップフォルダを作成して開きますか？\n{user_bk}",
+                    confirm_text="ユーザー領域で開く",
+                    cancel_text="閉じる",
+                ):
+                    try:
+                        os.makedirs(user_bk, exist_ok=True)
+                        self.backup_dir_path = user_bk
+                        if hasattr(os, "startfile"):
+                            os.startfile(user_bk)
+                        elif sys.platform == "darwin":
+                            subprocess.Popen(["open", user_bk])
+                        else:
+                            subprocess.Popen(["xdg-open", user_bk])
+                        return
+                    except Exception as exc2:
+                        ModernDialog.show_error(
+                            self.root, "エラー", f"バックアップフォルダを開けませんでした:\n{exc2}"
+                        )
+                        return
+            ModernDialog.show_error(
+                self.root, "エラー", f"バックアップフォルダを開けませんでした:\n{exc}"
+            )
         except Exception as exc:
             ModernDialog.show_error(
                 self.root, "エラー", f"バックアップフォルダを開けませんでした:\n{exc}"
@@ -6194,12 +6678,20 @@ class MultiTextReplacerApp:
         )
 
         def update_preview(*_):
-            if not enabled_var.get() or not exe_var.get().strip():
+            exe_raw = exe_var.get().strip()
+            if not enabled_var.get() or not exe_raw:
                 preview_var.set("(既定の関連付けアプリケーションで開きます)")
             else:
-                exe_part = f'"{exe_var.get().strip()}"'
-                arg_part = f" {args_var.get().strip()}" if args_var.get().strip() else ""
-                preview_var.set(f'{exe_part}{arg_part} "<対象ファイルパス>"')
+                cmd_list, parse_err = self._build_editor_command(
+                    exe_raw, args_var.get(), "<対象ファイルパス>"
+                )
+                joined = " ".join(
+                    f'"{part}"' if (" " in part or not part) else part for part in cmd_list
+                )
+                if parse_err:
+                    preview_var.set(f"{joined}  [※引数解釈注意]")
+                else:
+                    preview_var.set(joined)
 
         def is_auto_save_active() -> bool:
             return bool(dlg_save_texts_var.get() or dlg_save_layout_var.get())
@@ -6254,6 +6746,32 @@ class MultiTextReplacerApp:
             selected = filedialog.askdirectory(parent=dlg, title="バックアップ保存先フォルダを選択")
             if selected:
                 dlg_backup_dir_var.set(os.path.normpath(selected))
+
+        def prompt_backup_dir_if_empty() -> bool:
+            if not dlg_backup_var.get() or dlg_backup_dir_var.get().strip():
+                return True
+            default_bk = (
+                get_user_backup_dir()
+                if self.uses_user_settings_dir
+                else os.path.join(self.app_base_dir, "backups")
+            )
+            choose_dir = ModernDialog.ask_yes_no(
+                dlg,
+                "バックアップフォルダの指定",
+                "バックアップが有効ですが、保存先フォルダが指定されていません。\n"
+                "バックアップ先フォルダを指定しますか？\n\n"
+                f"※ 指定しない場合は既定フォルダ（{default_bk}）を使用します。",
+                confirm_text="フォルダを指定",
+                cancel_text="既定のまま続行",
+            )
+            if choose_dir:
+                selected_bk = filedialog.askdirectory(
+                    parent=dlg, title="バックアップ保存先フォルダを選択"
+                )
+                if not selected_bk:
+                    return False
+                dlg_backup_dir_var.set(os.path.normpath(selected_bk))
+            return True
 
         tk.Label(
             frame,
@@ -6726,8 +7244,19 @@ class MultiTextReplacerApp:
         bk_gens_entry.bind("<FocusIn>", lambda _e: bk_gens_field.set_focus(True))
         bk_gens_entry.bind("<FocusOut>", lambda _e: bk_gens_field.set_focus(False))
 
-        def sync_backup_controls():
+        _handling_backup_toggle = False
+
+        def sync_backup_controls(from_toggle: bool = False):
+            nonlocal _handling_backup_toggle
+            if _handling_backup_toggle:
+                return
             is_on = dlg_backup_var.get()
+            if from_toggle and is_on:
+                _handling_backup_toggle = True
+                try:
+                    prompt_backup_dir_if_empty()
+                finally:
+                    _handling_backup_toggle = False
             st = tk.NORMAL if is_on else tk.DISABLED
             fg_c = self.TEXT_SUB if is_on else "#94a3b8"
             bg_c = self.BG_SURFACE if is_on else "#f1f5f9"
@@ -6746,13 +7275,13 @@ class MultiTextReplacerApp:
             text="置換実行前に元ファイルをバックアップする",
             variable=dlg_backup_var,
             bg_outer=self.BG_CARD,
-            command=sync_backup_controls,
+            command=lambda: sync_backup_controls(from_toggle=True),
             font=font_norm,
         ).pack(fill=tk.X, pady=(0, 2))
         lbl_bk_dir.pack(anchor="w")
         bk_row.pack(fill=tk.X, pady=(2, 4))
         bk_gens_row.pack(fill=tk.X, pady=(0, 6))
-        sync_backup_controls()
+        sync_backup_controls(from_toggle=False)
 
         tk.Frame(frame, height=1, bg=self.BORDER_SOFT).pack(fill=tk.X, pady=(0, 6))
 
@@ -6803,7 +7332,7 @@ class MultiTextReplacerApp:
 
         lbl_exe_args = tk.Label(
             frame,
-            text="起動オプション引数（任意）:",
+            text="起動オプション引数（任意・{filepath} 指定可）:",
             bg=self.BG_CARD,
             fg=self.TEXT_SUB,
             font=font_note,
@@ -6901,6 +7430,10 @@ class MultiTextReplacerApp:
                 )
                 return
 
+            if not prompt_backup_dir_if_empty():
+                return
+            bk_dir_val = dlg_backup_dir_var.get().strip()
+
             ext_path_val = (
                 dlg_syntax_ext_var.get().strip()
                 if dlg_syntax_enabled_var.get()
@@ -6958,7 +7491,7 @@ class MultiTextReplacerApp:
             self.preserve_atime_var.set(a_flag if any_date_sub else False)
 
             self.backup_enabled = dlg_backup_var.get()
-            self.backup_dir_path = dlg_backup_dir_var.get().strip()
+            self.backup_dir_path = bk_dir_val
 
             self.exec_option_enabled = enabled_var.get()
             self.exec_program_path = exe_var.get().strip()
@@ -6968,7 +7501,11 @@ class MultiTextReplacerApp:
             self._save_all_ui_state_now()
             if self.storage_consent_granted:
                 self._write_storage_locator()
-            self.status_msg_var.set(f"設定を保存しました: {self.storage_path}")
+            self.status_msg_var.set(
+                f"設定を保存しました: {self.storage_path}"
+                if self.storage_consent_granted
+                else "設定を反映しました（メモリ動作中）"
+            )
             dlg.destroy()
 
         RoundedButton(
@@ -7039,6 +7576,7 @@ class MultiTextReplacerApp:
         current_year = datetime.datetime.now().year
         about_text = (
             "MultiTextReplacer - 複数行テキスト一括置換ツール\n"
+            f"バージョン: {APP_VERSION}\n"
             "（Unicode / 特殊文字対応・複数行一括置換ユーティリティ）\n\n"
             "【開発ステータス】\n"
             "  開発終了済み（現状渡し / Archived）\n"
@@ -7080,7 +7618,10 @@ class MultiTextReplacerApp:
         self._save_all_ui_state_now()
         if self.storage_consent_granted:
             self._write_storage_locator()
-        self.root.destroy()
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
 
     def select_folder(self):
         selected = filedialog.askdirectory()
@@ -7161,8 +7702,11 @@ class MultiTextReplacerApp:
         for enc in candidates:
             try:
                 with open(filepath, "r", encoding=enc, newline="") as f:
-                    return f.read(), enc
-            except (UnicodeDecodeError, LookupError):
+                    text = f.read()
+                if enc_option == "自動判別" and enc in ("cp932", "euc_jp") and "\ufffd" in text:
+                    continue
+                return text, enc
+            except (UnicodeDecodeError, LookupError, OSError):
                 continue
         return None, None
 
@@ -7184,8 +7728,8 @@ class MultiTextReplacerApp:
             return "CR"
         return "-"
 
-    def _apply_target_newline(self, text: str, original_nl: str) -> str:
-        choice = self.newline_var.get()
+    @staticmethod
+    def _apply_target_newline(text: str, original_nl: str, newline_choice: str) -> str:
         nl_map = {
             "変更しない": original_nl,
             "CRLF": "\r\n",
@@ -7195,7 +7739,7 @@ class MultiTextReplacerApp:
             "CR": "\r",
             "CR (旧Mac)": "\r",
         }
-        target_nl = nl_map.get(choice, original_nl)
+        target_nl = nl_map.get(newline_choice, original_nl)
         normalized = text.replace("\r\n", "\n").replace("\r", "\n")
         return normalized.replace("\n", target_nl)
 
@@ -7287,6 +7831,7 @@ class MultiTextReplacerApp:
                 self.encoding_var.get(),
                 search_str,
                 abs_backup_root,
+                self.stop_event,
             ),
             daemon=True,
         )
@@ -7316,6 +7861,7 @@ class MultiTextReplacerApp:
         enc_option: str,
         search_str: str,
         backup_root_abs: str,
+        stop_ev: threading.Event,
     ):
         patterns = [p.strip() for p in filter_str.split(";") if p.strip()]
         if not patterns:
@@ -7327,58 +7873,67 @@ class MultiTextReplacerApp:
         found_files = 0
         total_hits = 0
 
-        for root_path, dirs, files in os.walk(target_dir, followlinks=False):
-            if self.stop_event.is_set():
-                break
-            if not include_sub:
-                dirs.clear()
-            else:
-                kept_dirs = []
-                for dname in dirs:
-                    d_full = os.path.join(root_path, dname)
-                    if self._is_inside_or_same_path(
-                        d_full, backup_root_abs
-                    ) or self._is_inside_or_same_path(backup_root_abs, d_full):
-                        continue
-                    if excludes and self._is_excluded(dname, d_full, excludes):
-                        continue
-                    kept_dirs.append(dname)
-                dirs[:] = kept_dirs
-
-            for fname in files:
-                if self.stop_event.is_set():
+        try:
+            for root_path, dirs, files in os.walk(target_dir, followlinks=False):
+                if stop_ev.is_set():
                     break
-                full_path = os.path.join(root_path, fname)
-                if self._is_inside_or_same_path(full_path, backup_root_abs):
-                    continue
-                if excludes and self._is_excluded(fname, full_path, excludes):
-                    continue
-                if not any(fnmatch.fnmatch(fname, pat) for pat in patterns):
-                    continue
+                if not include_sub:
+                    dirs.clear()
+                else:
+                    kept_dirs = []
+                    for dname in dirs:
+                        d_full = os.path.join(root_path, dname)
+                        if self._is_inside_or_same_path(
+                            d_full, backup_root_abs
+                        ) or self._is_inside_or_same_path(backup_root_abs, d_full):
+                            continue
+                        if excludes and self._is_excluded(dname, d_full, excludes):
+                            continue
+                        kept_dirs.append(dname)
+                    dirs[:] = kept_dirs
 
-                content, detected_enc = self._read_file_with_encoding(full_path, enc_option)
-                if content is None or detected_enc is None:
-                    continue
+                for fname in files:
+                    if stop_ev.is_set():
+                        break
+                    full_path = os.path.join(root_path, fname)
+                    if self._is_inside_or_same_path(full_path, backup_root_abs):
+                        continue
+                    if excludes and self._is_excluded(fname, full_path, excludes):
+                        continue
+                    if not any(fnmatch.fnmatch(fname, pat) for pat in patterns):
+                        continue
 
-                norm_content = content.replace("\r\n", "\n").replace("\r", "\n")
-                hit_count = norm_content.count(norm_search)
+                    content, detected_enc = self._read_file_with_encoding(full_path, enc_option)
+                    if content is None or detected_enc is None:
+                        continue
 
-                if hit_count > 0:
-                    found_files += 1
-                    total_hits += hit_count
-                    nl_label = self._newline_label(self._detect_original_newline(content))
-                    self.root.after(
-                        0,
-                        self._append_tree_row,
-                        fname,
-                        root_path,
-                        full_path,
-                        hit_count,
-                        detected_enc,
-                        nl_label,
-                    )
+                    norm_content = content.replace("\r\n", "\n").replace("\r", "\n")
+                    hit_count = norm_content.count(norm_search)
 
-        self.root.after(0, self._finish_search, found_files, total_hits, self.stop_event.is_set())
+                    if hit_count > 0:
+                        found_files += 1
+                        total_hits += hit_count
+                        nl_label = self._newline_label(self._detect_original_newline(content))
+                        try:
+                            st = os.stat(full_path)
+                            snap_meta = {"mtime_ns": st.st_mtime_ns, "size": st.st_size}
+                        except OSError:
+                            snap_meta = None
+                        self._safe_ui_after(
+                            0,
+                            self._append_tree_row,
+                            fname,
+                            root_path,
+                            full_path,
+                            hit_count,
+                            detected_enc,
+                            nl_label,
+                            snap_meta,
+                        )
+        except Exception:
+            pass
+
+        self._safe_ui_after(0, self._finish_search, found_files, total_hits, stop_ev.is_set())
 
     def _append_tree_row(
         self,
@@ -7388,6 +7943,7 @@ class MultiTextReplacerApp:
         hit_count: int,
         enc: str,
         nl_label: str,
+        file_meta: dict | None = None,
     ):
         row_idx = len(self.tree.get_children())
         tag = "evenrow" if row_idx % 2 == 0 else "oddrow"
@@ -7403,13 +7959,14 @@ class MultiTextReplacerApp:
             "checked": True,
             "full_path": full_path,
             "encoding": enc,
+            "file_meta": file_meta,
         }
         self._update_count_status()
 
     def _finish_search(self, found_files: int, total_hits: int, stopped: bool):
         self._set_running_state(False)
         self._update_count_status()
-        self.root.after_idle(self._update_column_dividers)
+        self._safe_ui_after(0, self._update_column_dividers)
 
         if stopped:
             self.status_msg_var.set(f"検索を中断しました（抽出: {found_files}ファイル）")
@@ -7433,11 +7990,28 @@ class MultiTextReplacerApp:
                     f"検索が完了しました。\n\n・一致ファイル数: {found_files} 件\n・合計一致箇所数: {total_hits} 箇所",
                 )
 
+    def _collect_externally_modified_targets(
+        self, targets: list[tuple[str, dict]]
+    ) -> list[str]:
+        changed_names: list[str] = []
+        for _, info in targets:
+            meta = info.get("file_meta")
+            full_path = info.get("full_path", "")
+            if not meta or not os.path.isfile(full_path):
+                continue
+            try:
+                st = os.stat(full_path)
+                if st.st_mtime_ns != meta.get("mtime_ns") or st.st_size != meta.get("size"):
+                    changed_names.append(os.path.basename(full_path))
+            except OSError:
+                continue
+        return changed_names
+
     def start_replace(self):
         if self.is_running:
             return
         targets = [
-            (item_id, info)
+            (item_id, copy.deepcopy(info))
             for item_id, info in self.item_data.items()
             if info["checked"] and os.path.isfile(info["full_path"])
         ]
@@ -7446,6 +8020,24 @@ class MultiTextReplacerApp:
                 self.root, "確認", "置換対象のファイルがチェックされていません。"
             )
             return
+
+        changed_files = self._collect_externally_modified_targets(targets)
+        if changed_files:
+            preview_list = "\n".join(f"・{n}" for n in changed_files[:8])
+            more_note = (
+                f"\n（ほか {len(changed_files) - 8} 件）" if len(changed_files) > 8 else ""
+            )
+            if not ModernDialog.ask_yes_no(
+                self.root,
+                "外部変更の検知確認",
+                "検索後、以下のファイルが外部エディタ等で更新・保存されている可能性があります。\n"
+                "現在のファイル内容に対して置換を続行しますか？（再検索して一覧を更新することもできます）\n\n"
+                f"{preview_list}{more_note}",
+                confirm_text="このまま続行",
+                cancel_text="一旦中止",
+                variant="primary",
+            ):
+                return
 
         search_str = self.before_text.get("1.0", "end-1c")
         replace_str = self.after_text.get("1.0", "end-1c")
@@ -7496,18 +8088,30 @@ class MultiTextReplacerApp:
         run_folder_name = f"{_BACKUP_FOLDER_PREFIX}{stamp}"
         search_root_snapshot = self.dir_var.get().strip()
 
+        worker_cfg = {
+            "enc_option": self.encoding_var.get(),
+            "newline_choice": self.newline_var.get(),
+            "eff_mtime": eff_mtime,
+            "eff_ctime": eff_ctime,
+            "eff_atime": eff_atime,
+            "backup_enabled": bool(self.backup_enabled),
+            "backup_root_init": self._get_backup_root_dir(),
+            "backup_max_gens": int(self.backup_max_gens),
+            "filter_text": self.filter_var.get(),
+            "exclude_text": self.exclude_var.get(),
+            "date_summary": self._get_date_mode_summary(),
+        }
+
         thread = threading.Thread(
             target=self._worker_replace,
             args=(
                 targets,
                 search_str,
                 replace_str,
-                self.encoding_var.get(),
-                eff_mtime,
-                eff_ctime,
-                eff_atime,
                 run_folder_name,
                 search_root_snapshot,
+                worker_cfg,
+                self.stop_event,
             ),
             daemon=True,
         )
@@ -7518,12 +8122,10 @@ class MultiTextReplacerApp:
         targets: list[tuple[str, dict]],
         search_str: str,
         replace_str: str,
-        enc_option: str,
-        eff_mtime: bool,
-        eff_ctime: bool,
-        eff_atime: bool,
         run_folder_name: str,
         search_root_snapshot: str,
+        worker_cfg: dict,
+        stop_ev: threading.Event,
     ):
         norm_search = search_str.replace("\r\n", "\n").replace("\r", "\n")
         norm_replace = replace_str.replace("\r\n", "\n").replace("\r", "\n")
@@ -7532,99 +8134,128 @@ class MultiTextReplacerApp:
         total_replaced_count = 0
         error_files = 0
         did_backup = False
+        active_backup_root: str | None = None
         backed_up_records: list[dict] = []
 
-        for item_id, info in targets:
-            if self.stop_event.is_set():
-                break
+        enc_option = worker_cfg["enc_option"]
+        newline_choice = worker_cfg["newline_choice"]
+        eff_mtime = worker_cfg["eff_mtime"]
+        eff_ctime = worker_cfg["eff_ctime"]
+        eff_atime = worker_cfg["eff_atime"]
+        backup_enabled = worker_cfg["backup_enabled"]
+        current_bk_root = worker_cfg["backup_root_init"]
 
-            full_path = info["full_path"]
+        try:
+            for item_id, info in targets:
+                if stop_ev.is_set():
+                    break
 
-            content, used_enc = self._read_file_with_encoding(full_path, enc_option)
-            if content is None:
-                content, used_enc = self._read_file_with_encoding(full_path, "自動判別")
-            if content is None or used_enc is None:
-                error_files += 1
-                self.root.after(0, self._mark_row_error, item_id)
-                continue
+                full_path = info["full_path"]
 
-            original_nl = self._detect_original_newline(content)
-            norm_content = content.replace("\r\n", "\n").replace("\r", "\n")
-            count = norm_content.count(norm_search)
+                content, used_enc = self._read_file_with_encoding(full_path, enc_option)
+                if content is None or used_enc is None:
+                    error_files += 1
+                    self._safe_ui_after(0, self._mark_row_error, item_id)
+                    continue
 
-            if count <= 0:
-                skipped_zero_files += 1
-                self.root.after(0, self._mark_row_skipped, item_id)
-                continue
+                original_nl = self._detect_original_newline(content)
+                norm_content = content.replace("\r\n", "\n").replace("\r", "\n")
+                count = norm_content.count(norm_search)
 
-            replaced_norm = norm_content.replace(norm_search, norm_replace)
-            final_content = self._apply_target_newline(replaced_norm, original_nl)
+                if count <= 0:
+                    skipped_zero_files += 1
+                    self._safe_ui_after(0, self._mark_row_skipped, item_id)
+                    continue
 
-            if final_content == content:
-                skipped_zero_files += 1
-                self.root.after(0, self._mark_row_skipped, item_id)
-                continue
-
-            snapshot = (
-                capture_file_dates(full_path)
-                if (eff_mtime or eff_ctime or eff_atime)
-                else None
-            )
-
-            new_nl_label = self._newline_label(self._detect_original_newline(final_content))
-            try:
-                rel_path = self._compute_backup_relative_path(
-                    full_path, base_root=search_root_snapshot
+                replaced_norm = norm_content.replace(norm_search, norm_replace)
+                final_content = self._apply_target_newline(
+                    replaced_norm, original_nl, newline_choice
                 )
-                self._create_backup_if_enabled(
-                    full_path, run_folder_name, base_root=search_root_snapshot
+
+                if final_content == content:
+                    skipped_zero_files += 1
+                    self._safe_ui_after(0, self._mark_row_skipped, item_id)
+                    continue
+
+                snapshot = (
+                    capture_file_dates(full_path)
+                    if (eff_mtime or eff_ctime or eff_atime)
+                    else None
                 )
-                if self.backup_enabled:
-                    did_backup = True
-                    backed_up_records.append(
-                        {"rel_path": rel_path, "full_path": full_path, "count": count}
+
+                new_nl_label = self._newline_label(self._detect_original_newline(final_content))
+                try:
+                    rel_path = self._compute_backup_relative_path(
+                        full_path, base_root=search_root_snapshot
                     )
+                    if backup_enabled:
+                        saved_bk_root = self._create_backup_if_enabled(
+                            full_path,
+                            run_folder_name,
+                            base_root=search_root_snapshot,
+                            backup_root_override=current_bk_root,
+                        )
+                        if saved_bk_root:
+                            current_bk_root = saved_bk_root
+                            active_backup_root = saved_bk_root
+                            did_backup = True
+                            backed_up_records.append(
+                                {"rel_path": rel_path, "full_path": full_path, "count": count}
+                            )
 
-                with open(full_path, "w", encoding=used_enc, newline="") as f:
-                    f.write(final_content)
+                    with open(full_path, "w", encoding=used_enc, newline="") as f:
+                        f.write(final_content)
 
-                if snapshot is not None:
-                    restore_file_dates(
-                        full_path,
-                        snapshot,
-                        preserve_mtime=eff_mtime,
-                        preserve_ctime=eff_ctime,
-                        preserve_atime=eff_atime,
+                    if snapshot is not None:
+                        restore_file_dates(
+                            full_path,
+                            snapshot,
+                            preserve_mtime=eff_mtime,
+                            preserve_ctime=eff_ctime,
+                            preserve_atime=eff_atime,
+                        )
+
+                    replaced_files += 1
+                    total_replaced_count += count
+                    self._safe_ui_after(
+                        0, self._mark_row_replaced, item_id, count, used_enc, new_nl_label
                     )
+                except OSError:
+                    error_files += 1
+                    self._safe_ui_after(0, self._mark_row_error, item_id)
+        except Exception:
+            pass
 
-                replaced_files += 1
-                total_replaced_count += count
-                self.root.after(
-                    0, self._mark_row_replaced, item_id, count, used_enc, new_nl_label
-                )
-            except OSError:
-                error_files += 1
-                self.root.after(0, self._mark_row_error, item_id)
-
-        if did_backup and self.backup_enabled:
+        if did_backup and active_backup_root:
             self._write_backup_metadata(
                 run_folder_name=run_folder_name,
                 search_root=search_root_snapshot,
                 search_str=search_str,
                 replace_str=replace_str,
                 backed_up_records=backed_up_records,
-                stopped=self.stop_event.is_set(),
+                stopped=stop_ev.is_set(),
+                backup_root_override=active_backup_root,
+                filter_text=worker_cfg["filter_text"],
+                exclude_text=worker_cfg["exclude_text"],
+                encoding_text=enc_option,
+                newline_text=newline_choice,
+                date_summary=worker_cfg["date_summary"],
+                eff_m=eff_mtime,
+                eff_c=eff_ctime,
+                eff_a=eff_atime,
             )
-            self._prune_old_backups(self._get_backup_root_dir())
+            self._prune_old_backups(
+                active_backup_root, max_gens=worker_cfg["backup_max_gens"]
+            )
 
-        self.root.after(
+        self._safe_ui_after(
             0,
             self._finish_replace,
             replaced_files,
             skipped_zero_files,
             total_replaced_count,
             error_files,
-            self.stop_event.is_set(),
+            stop_ev.is_set(),
         )
 
     def _mark_row_replaced(self, item_id: str, count: int, used_enc: str, nl_label: str):
@@ -7635,6 +8266,14 @@ class MultiTextReplacerApp:
             vals[4] = used_enc
             vals[5] = nl_label
             self.tree.item(item_id, values=vals)
+            try:
+                st = os.stat(self.item_data[item_id]["full_path"])
+                self.item_data[item_id]["file_meta"] = {
+                    "mtime_ns": st.st_mtime_ns,
+                    "size": st.st_size,
+                }
+            except OSError:
+                pass
 
     def _mark_row_skipped(self, item_id: str):
         if item_id not in self.item_data:
