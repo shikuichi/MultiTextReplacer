@@ -1,0 +1,261 @@
+{
+  "TOML - Sample": {
+    "label": "TOML - Sample",
+    "rules": [
+      {
+        "name": "toml_comment",
+        "pattern": "#.*$",
+        "fg": "#64748b",
+        "bg": "#f1f5f9"
+      },
+      {
+        "name": "toml_section",
+        "pattern": "^\\s*\\[[^\\]]+\\]",
+        "fg": "#2563eb",
+        "bold": true
+      },
+      {
+        "name": "toml_key",
+        "pattern": "^\\s*([A-Za-z0-9_-]+)\\s*=",
+        "group": 1,
+        "fg": "#7c3aed"
+      },
+      {
+        "name": "toml_string",
+        "pattern": "\"\"\"[\\s\\S]*?\"\"\"|'''[\\s\\S]*?'''|\"[^\"]*\"|'[^']*'",
+        "fg": "#059669"
+      }
+    ]
+  },
+  "YAML - Sample": {
+    "label": "YAML - Sample",
+    "rules": [
+      {
+        "name": "yaml_comment",
+        "pattern": "#.*$",
+        "fg": "#64748b"
+      },
+      {
+        "name": "yaml_key",
+        "pattern": "^\\s*([A-Za-z0-9_.-]+)\\s*:",
+        "group": 1,
+        "fg": "#2563eb",
+        "bold": true
+      },
+      {
+        "name": "yaml_string",
+        "pattern": "\"[^\"\\n]*\"|'[^'\\n]*'",
+        "fg": "#059669"
+      },
+      {
+        "name": "yaml_bool_null",
+        "pattern": "\\b(true|false|null|~)\\b",
+        "fg": "#7c3aed",
+        "bold": true
+      }
+    ]
+  },
+  "Markdown - Sample": {
+    "label": "Markdown - Sample",
+    "rules": [
+      {
+        "name": "md_heading",
+        "pattern": "^#{1,6}\\s+.*$",
+        "fg": "#2563eb",
+        "bold": true
+      },
+      {
+        "name": "md_code_inline",
+        "pattern": "`[^`\\n]+`",
+        "fg": "#059669",
+        "bg": "#f1f5f9"
+      },
+      {
+        "name": "md_bold",
+        "pattern": "\\*\\*[^*\\n]+\\*\\*",
+        "fg": "#7c3aed",
+        "bold": true
+      },
+      {
+        "name": "md_link",
+        "pattern": "\\[[^\\]]+\\]\\([^)]+\\)",
+        "fg": "#d97706"
+      }
+    ]
+  },
+  "INI - Sample": {
+    "label": "INI - Sample",
+    "rules": [
+      {
+        "name": "ini_comment",
+        "pattern": "^\\s*[;#].*$",
+        "fg": "#64748b"
+      },
+      {
+        "name": "ini_section",
+        "pattern": "^\\s*\\[[^\\]]+\\]",
+        "fg": "#2563eb",
+        "bold": true
+      },
+      {
+        "name": "ini_key",
+        "pattern": "^\\s*([^=;#\\s]+)\\s*=",
+        "group": 1,
+        "fg": "#7c3aed"
+      }
+    ]
+  },
+  "C/C++ - Sample": {
+    "label": "C/C++ - Sample",
+    "rules": [
+      {
+        "name": "cpp_comment",
+        "pattern": "//[^\\n]*|/\\*[\\s\\S]*?\\*/",
+        "fg": "#64748b"
+      },
+      {
+        "name": "cpp_preproc",
+        "pattern": "^\\s*#[a-zA-Z]+.*$",
+        "fg": "#7c3aed"
+      },
+      {
+        "name": "cpp_string",
+        "pattern": "\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*'",
+        "fg": "#059669"
+      },
+      {
+        "name": "cpp_keyword",
+        "pattern": "\\b(int|void|char|double|float|bool|const|static|struct|class|public|private|return|if|else|for|while|switch|case|break|namespace|using|nullptr|true|false)\\b",
+        "fg": "#2563eb",
+        "bold": true
+      }
+    ]
+  },
+  "Rust - Sample": {
+    "label": "Rust - Sample",
+    "rules": [
+      {
+        "name": "rs_comment",
+        "pattern": "//[^\\n]*|/\\*[\\s\\S]*?\\*/",
+        "fg": "#64748b"
+      },
+      {
+        "name": "rs_string",
+        "pattern": "\"(?:\\\\.|[^\"\\\\])*\"",
+        "fg": "#059669"
+      },
+      {
+        "name": "rs_keyword",
+        "pattern": "\\b(fn|let|mut|pub|struct|enum|impl|trait|use|mod|match|if|else|for|while|loop|return|async|await|self|Self|true|false)\\b",
+        "fg": "#2563eb",
+        "bold": true
+      },
+      {
+        "name": "rs_macro",
+        "pattern": "\\b[a-z_][a-z0-9_]*!",
+        "fg": "#7c3aed"
+      }
+    ]
+  },
+  "Go - Sample": {
+    "label": "Go - Sample",
+    "rules": [
+      {
+        "name": "go_comment",
+        "pattern": "//[^\\n]*|/\\*[\\s\\S]*?\\*/",
+        "fg": "#64748b"
+      },
+      {
+        "name": "go_string",
+        "pattern": "`[\\s\\S]*?`|\"(?:\\\\.|[^\"\\\\])*\"",
+        "fg": "#059669"
+      },
+      {
+        "name": "go_keyword",
+        "pattern": "\\b(package|import|func|var|const|type|struct|interface|map|chan|go|defer|return|if|else|for|range|switch|case|default|select|nil|true|false)\\b",
+        "fg": "#2563eb",
+        "bold": true
+      }
+    ]
+  },
+  "Java - Sample": {
+    "label": "Java - Sample",
+    "rules": [
+      {
+        "name": "java_comment",
+        "pattern": "//[^\\n]*|/\\*[\\s\\S]*?\\*/",
+        "fg": "#64748b"
+      },
+      {
+        "name": "java_annotation",
+        "pattern": "@[A-Za-z_][A-Za-z0-9_]*",
+        "fg": "#7c3aed"
+      },
+      {
+        "name": "java_string",
+        "pattern": "\"(?:\\\\.|[^\"\\\\])*\"",
+        "fg": "#059669"
+      },
+      {
+        "name": "java_keyword",
+        "pattern": "\\b(public|private|protected|static|final|class|interface|extends|implements|void|int|long|double|boolean|new|return|if|else|for|while|try|catch|finally|throw|throws|import|package|null|true|false)\\b",
+        "fg": "#2563eb",
+        "bold": true
+      }
+    ]
+  },
+  "Batch - Sample": {
+    "label": "Batch - Sample",
+    "rules": [
+      {
+        "name": "bat_comment",
+        "pattern": "(?i)^\\s*(rem\\b|::).*$",
+        "fg": "#64748b"
+      },
+      {
+        "name": "bat_var",
+        "pattern": "%[^%\\n]+%|![^!\\n]+!",
+        "fg": "#7c3aed",
+        "bold": true
+      },
+      {
+        "name": "bat_keyword",
+        "pattern": "(?i)\\b(echo|set|if|else|for|in|do|goto|call|exit|pause|cd|dir|copy|move|del|mkdir|rmdir|exist|not)\\b",
+        "fg": "#2563eb",
+        "bold": true
+      },
+      {
+        "name": "bat_string",
+        "pattern": "\"[^\"\\n]*\"",
+        "fg": "#059669"
+      }
+    ]
+  },
+  "PowerShell - Sample": {
+    "label": "PowerShell - Sample",
+    "rules": [
+      {
+        "name": "ps_comment",
+        "pattern": "#[^\\n]*|<#[\\s\\S]*?#>",
+        "fg": "#64748b"
+      },
+      {
+        "name": "ps_var",
+        "pattern": "\\$[A-Za-z0-9_:]+",
+        "fg": "#7c3aed",
+        "bold": true
+      },
+      {
+        "name": "ps_keyword",
+        "pattern": "(?i)\\b(function|param|if|elseif|else|foreach|for|while|switch|try|catch|finally|throw|return|Write-Host|Get-ChildItem|Set-Location)\\b",
+        "fg": "#2563eb",
+        "bold": true
+      },
+      {
+        "name": "ps_string",
+        "pattern": "\"(?:`.|[^\"])*\"|'[^']*'",
+        "fg": "#059669"
+      }
+    ]
+  }
+}
