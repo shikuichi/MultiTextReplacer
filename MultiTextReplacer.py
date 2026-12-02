@@ -2109,7 +2109,6 @@ class MultiTextReplacerApp:
     DEFAULT_BACKUP_ENABLED = "1"
     DEFAULT_BACKUP_MAX_GENS = "10"
     DEFAULT_BEGINNER_MODE = "1"
-    DEFAULT_DEMO_AUTO_ENABLED = "1"
     DEFAULT_DEMO_COMPLETED_ONCE = "0"
     DEFAULT_SYNTAX_ENABLED = "0"
     DEFAULT_SYNTAX_LANG = "HTML"
@@ -2133,6 +2132,52 @@ class MultiTextReplacerApp:
         ("newline", "改行コード", 88, "center"),
     ]
     DEFAULT_VISIBLE_COLS = ["status", "filename", "path", "count"]
+
+    def _has_active_editor_work(self) -> bool:
+        try:
+            before_val = self.before_text.get("1.0", "end-1c")
+            after_val = self.after_text.get("1.0", "end-1c")
+        except tk.TclError:
+            before_val = ""
+            after_val = ""
+        return bool(
+            before_val.strip()
+            or after_val.strip()
+            or self.dir_var.get().strip()
+        )
+
+    def _prompt_startup_demo(self):
+        if not self._is_ui_alive() or self.is_running:
+            return
+        if not self.is_first_run or self.demo_completed_once:
+            return
+
+        editing_note = (
+            "\n※ 現在テキスト編集中・入力中の内容がある場合、デモンストレーションを\n"
+            "   開始すると作業中の入力内容は上書き・消去されます。\n"
+            if self._has_active_editor_work()
+            else "\n※ デモンストレーションを開始すると、画面上の入力欄や条件は\n"
+            "   サンプル内容に上書きされます（作業中の入力内容は消去されます）。\n"
+        )
+
+        wants_demo = ModernDialog.ask_yes_no(
+            self.root,
+            "初回デモンストレーションのご案内",
+            "安全なテスト用フォルダを使い、検索から一括置換までの流れを\n"
+            "デモンストレーションで実演します。開始しますか？\n"
+            f"{editing_note}\n"
+            "※「ヘルプ」＞「使い方のデモンストレーションを体験...」から\n"
+            " いつでも再実行できます。",
+            confirm_text="開始する",
+            cancel_text="今はしない",
+            variant="primary",
+        )
+        if wants_demo:
+            self.start_interactive_demo(skip_editing_confirm=True)
+        else:
+            self.demo_completed_once = True
+            self._set_setting("demo_completed_once", "1")
+            self._save_all_ui_state_now()
 
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -2184,6 +2229,7 @@ class MultiTextReplacerApp:
         self.anim_after_id: str | None = None
 
         self.col_dividers: list[tk.Frame] = []
+        self._help_badges: list[tk.Canvas] = []
 
         self.exec_option_enabled = False
         self.exec_program_path = ""
@@ -2192,7 +2238,6 @@ class MultiTextReplacerApp:
         self.backup_dir_path = ""
         self.backup_max_gens = int(self.DEFAULT_BACKUP_MAX_GENS)
         self.beginner_mode = self.DEFAULT_BEGINNER_MODE == "1"
-        self.demo_auto_enabled = self.DEFAULT_DEMO_AUTO_ENABLED == "1"
         self.demo_completed_once = self.DEFAULT_DEMO_COMPLETED_ONCE == "1"
         self._demo_temp_dir: str | None = None
         self.syntax_highlight_enabled = False
@@ -2231,6 +2276,7 @@ class MultiTextReplacerApp:
         self._load_history_to_combos()
         self._refresh_undo_redo_buttons()
         self._apply_text_decorations_all()
+        self._refresh_beginner_badges()
 
         self._is_loading_ui = False
         self._apply_app_icon()
@@ -2241,12 +2287,7 @@ class MultiTextReplacerApp:
             lambda _e: self._safe_ui_after(0, self._apply_app_icon),
             add="+",
         )
-        if (
-            self.is_first_run
-            and self.beginner_mode
-            and self.demo_auto_enabled
-            and not self.demo_completed_once
-        ):
+        if self.is_first_run and not self.demo_completed_once:
             self._safe_ui_after(650, self._prompt_startup_demo)
 
     def _is_ui_alive(self) -> bool:
@@ -2264,7 +2305,6 @@ class MultiTextReplacerApp:
             return None
 
     def _sanitize_storage_path(self, path_str: str) -> str:
-        """テンポラリ領域のパスを除外し、問題なければ正規化したパスを返す"""
         cleaned = (path_str or "").strip()
         if not cleaned:
             return ""
@@ -2425,7 +2465,6 @@ class MultiTextReplacerApp:
     def _fallback_storage_to_user_or_memory(
         self, failed_path: str, reason: str, snapshot: dict | None = None
     ) -> bool:
-        """保存失敗時にユーザー領域へ退避するか尋ね、不可・拒否ならメモリ動作へ切り替える"""
         user_dir = get_user_settings_dir()
         user_file = self._default_file_for_format(self.storage_format, user_dir)
         same_as_user = os.path.normcase(os.path.abspath(failed_path)) == os.path.normcase(
@@ -2896,9 +2935,6 @@ class MultiTextReplacerApp:
 
         self.beginner_mode = (
             self._get_setting("beginner_mode_enabled", self.DEFAULT_BEGINNER_MODE) == "1"
-        )
-        self.demo_auto_enabled = (
-            self._get_setting("demo_auto_enabled", self.DEFAULT_DEMO_AUTO_ENABLED) == "1"
         )
         self.demo_completed_once = (
             self._get_setting("demo_completed_once", self.DEFAULT_DEMO_COMPLETED_ONCE) == "1"
@@ -3523,7 +3559,6 @@ class MultiTextReplacerApp:
             "backup_dir_path": safe_backup_dir,
             "backup_max_gens": str(self.backup_max_gens),
             "beginner_mode_enabled": "1" if self.beginner_mode else "0",
-            "demo_auto_enabled": "1" if self.demo_auto_enabled else "0",
             "demo_completed_once": "1" if self.demo_completed_once else "0",
             "syntax_highlight_enabled": "1" if self.syntax_highlight_enabled else "0",
             "syntax_language": self.syntax_language,
@@ -3874,7 +3909,7 @@ class MultiTextReplacerApp:
             except tk.TclError:
                 pass
         self._highlight_after_ids[key] = self._safe_ui_after(
-            80, lambda: self._apply_text_decorations(key, widget)
+            30, lambda: self._apply_text_decorations(key, widget)
         )
 
     def _apply_text_decorations(self, key: str, widget: tk.Text):
@@ -4080,10 +4115,6 @@ class MultiTextReplacerApp:
                         "label": "使い方のデモンストレーションを体験...",
                         "command": self.start_interactive_demo,
                     },
-                    {
-                        "label": "初心者向けガイド（全項目一覧）",
-                        "command": lambda: self.show_beginner_guide_dialog("all"),
-                    },
                     {"type": "separator"},
                     {"label": "このアプリについて(A)", "command": self.show_about_dialog},
                 ],
@@ -4102,7 +4133,6 @@ class MultiTextReplacerApp:
     def _create_big_help_badge(
         self, parent: tk.Widget, topic: str, bg_outer: str | None = None
     ) -> tk.Canvas:
-        """「？」ヘルプバッジを生成する"""
         outer = bg_outer or self.BG_CARD
         badge = tk.Canvas(
             parent,
@@ -4142,9 +4172,22 @@ class MultiTextReplacerApp:
         badge.bind("<Enter>", lambda _e: draw_badge(True))
         badge.bind("<Leave>", lambda _e: draw_badge(False))
         badge.bind("<ButtonRelease-1>", lambda _e, t=topic: self.show_beginner_guide_dialog(t))
+        self._help_badges.append(badge)
         return badge
 
-    def show_beginner_guide_dialog(self, topic: str = "all"):
+    def _refresh_beginner_badges(self):
+        for badge in self._help_badges:
+            try:
+                if not badge.winfo_exists():
+                    continue
+                if self.beginner_mode:
+                    badge.pack(side=tk.RIGHT)
+                else:
+                    badge.pack_forget()
+            except tk.TclError:
+                pass
+
+    def show_beginner_guide_dialog(self, topic: str):
         guides: dict[str, tuple[str, str]] = {
             "folder": (
                 "対象フォルダ・サブフォルダの解説",
@@ -4212,52 +4255,32 @@ class MultiTextReplacerApp:
                 "・『ツール』→『バックアップから復元...』から世代やファイルを選んで復元できます。",
             ),
         }
-
         if topic in guides:
             title, body = guides[topic]
             ModernDialog.show_info(self.root, title, body)
-            return
-
-        all_sections = [
-            sec_body for _, (_, sec_body) in guides.items()
-        ]
-        ModernDialog.show_info(
-            self.root,
-            "初心者向けガイド（全項目一覧）",
-            "\n\n".join(all_sections),
-        )
 
     def _prompt_startup_demo(self):
         if not self._is_ui_alive() or self.is_running:
             return
-        if not (self.is_first_run and self.beginner_mode and self.demo_auto_enabled):
+        if not self.is_first_run or self.demo_completed_once:
             return
-        if self.demo_completed_once:
-            return
-        if ModernDialog.ask_yes_no(
+
+        wants_demo = ModernDialog.ask_yes_no(
             self.root,
-            "使い方のデモンストレーション",
-            "はじめてお使いの方向けに、安全なテスト用フォルダで\n"
-            "「検索 → プレビュー → 一括置換」の流れを体験できる\n"
-            "デモンストレーションモードを実行しますか？\n\n"
-            "※ 実際の作業フォルダには一切影響しません。\n"
-            "※ 最後まで体感すると「次回からは自動実行しない」設定も選べます。",
-            confirm_text="デモを始める",
-            cancel_text="スキップ",
+            "初回デモンストレーションのご案内",
+            "安全なテスト用フォルダを使い、検索から一括置換までの流れを\n"
+            "デモンストレーションで実演します。開始しますか？\n\n"
+            "※「ヘルプ」＞「使い方のデモンストレーションを体験...」から\n"
+            " いつでも再実行できます。",
+            confirm_text="開始する",
+            cancel_text="今はしない",
             variant="primary",
-        ):
+        )
+        if wants_demo:
             self.start_interactive_demo()
         else:
-            if ModernDialog.ask_yes_no(
-                self.root,
-                "次回起動時の案内設定",
-                "次回起動時にも、このデモンストレーションの案内を表示しますか？",
-                confirm_text="表示する",
-                cancel_text="表示しない",
-            ):
-                self.demo_auto_enabled = True
-            else:
-                self.demo_auto_enabled = False
+            self.demo_completed_once = True
+            self._set_setting("demo_completed_once", "1")
             self._save_all_ui_state_now()
 
     def _cleanup_demo_temp_dir(self):
@@ -4304,20 +4327,34 @@ class MultiTextReplacerApp:
 
         return sample_dir
 
-    def start_interactive_demo(self):
+    def start_interactive_demo(self, skip_editing_confirm: bool = False):
         if self.is_running:
             ModernDialog.show_warning(
                 self.root, "確認", "他の処理を実行中のためデモを開始できません。"
             )
             return
 
+        if not skip_editing_confirm and self._has_active_editor_work():
+            proceed = ModernDialog.ask_yes_no(
+                self.root,
+                "入力内容の確認",
+                "現在テキスト編集中・入力中の内容があります。\n"
+                "デモンストレーションモードに入ると、作業中の入力内容は\n"
+                "上書き・消去されますが、開始しますか？",
+                confirm_text="開始する",
+                cancel_text="キャンセル",
+                variant="primary",
+            )
+            if not proceed:
+                return
+
         sample_dir = self._prepare_demo_sample_dir()
         search_sample = "旧ブランド名"
-        replace_sample = "新ブランド名（デモ置換済）"
+        replace_sample = "新ブランド名（お試し置換済）"
 
         dlg = tk.Toplevel(self.root)
         dlg.title("デモンストレーションモード - ステップ体験")
-        dlg.geometry("560x380")
+        dlg.geometry("560x360")
         dlg.resizable(False, False)
         dlg.configure(bg=self.BG_CARD)
         dlg.transient(self.root)
@@ -4325,35 +4362,36 @@ class MultiTextReplacerApp:
         apply_titlebar_color(dlg, self.BG_CARD)
 
         step_idx = {"cur": 0}
-        dont_show_again_var = tk.BooleanVar(value=False)
 
         steps = [
             (
-                "STEP 1 / 4：デモ用フォルダと検索・置換テキストのセット",
-                f"安全な一時フォルダにサンプルファイルを用意しました。\n"
-                f"・フォルダ: {sample_dir}\n"
-                f"・サブフォルダ（pages/）も対象、除外（node_modules/）は対象外です。\n"
-                f"・検索語: 「{search_sample}」\n"
-                f"・置換後: 「{replace_sample}」\n\n"
-                "「次へ（条件を反映）」を押すと、画面に条件がセットされます。",
+                "STEP 1 / 4：お試し用の準備ができました",
+                f"練習用のフォルダとサンプルファイルを一時的に作成しました。\n"
+                f"（パソコンの大切なデータは書き換わらないのでご安心ください）\n\n"
+                f"・お試しフォルダ: {sample_dir}\n"
+                f"・検索する言葉: 「{search_sample}」\n"
+                f"・置き換える言葉: 「{replace_sample}」\n"
+                f"※サブフォルダ（pages/）も対象にし、不要なフォルダ（node_modules/）は自動でスキップします。\n\n"
+                "「次へ」を押すと、これらの条件が画面に自動入力されます。",
             ),
             (
-                "STEP 2 / 4：対象ファイルの検索（抽出）を実行",
-                "画面の「検索するテキスト」「置き換えるテキスト」「対象フォルダ」がセットされました。\n"
-                "「次へ（検索を実行）」を押すと、一致するファイル（index.html / pages/about.html）を\n"
-                "下部の「抽出ファイル一覧」に抽出します。",
+                "STEP 2 / 4：書き換えるファイルを探す",
+                "画面に検索条件とフォルダが入力されました！\n\n"
+                "「次へ」を押すと、条件に合うファイル（index.html など）を探し出し、\n"
+                "下の「抽出ファイル一覧」にリストアップします。",
             ),
             (
-                "STEP 3 / 4：一括置換を実行して結果を確認",
-                "一致ファイルが抽出されました！\n"
-                "「次へ（置換を実行）」を押すと、デモ用フォルダ内のファイルに対して\n"
-                "一括置換を実行し、一覧の状態が「置換済」に変わります。",
+                "STEP 3 / 4：まとめて書き換えて結果を見る",
+                "対象のファイルが見つかりました！\n\n"
+                "「次へ」を押すと、見つかったファイルの中身をまとめて書き換えます。\n"
+                "一覧の状態が「置換済」に変わるのをぜひ確認してみてください。",
             ),
             (
-                "STEP 4 / 4：デモンストレーション完了！",
-                "お疲れさまでした！一連の操作の流れを最後まで体感できました。\n\n"
-                "・実際の作業では、必ず対象フォルダと「置換前プレビュー」を確認してください。\n"
-                "・いつでも「ヘルプ」→「使い方のデモンストレーションを体験...」から再実行できます。",
+                "STEP 4 / 4：お試し体験完了！",
+                "お疲れさまでした！一連の基本操作はこれでバッチリです。\n\n"
+                "💡 実際に使うときのポイント\n"
+                "・大切なファイルを書き換える前に、対象フォルダと「置換前プレビュー」を必ず確認しましょう。\n"
+                "・もう一度試したいときは、いつでも「ヘルプ」→「使い方のデモンストレーションを体験...」からやり直せます。",
             ),
         ]
 
@@ -4382,26 +4420,15 @@ class MultiTextReplacerApp:
             padx=12,
             pady=10,
         )
-        lbl_step_body.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
-
-        opt_check = ModernCheckbutton(
-            frame,
-            text="次回からはデモンストレーションを自動実行しない",
-            variable=dont_show_again_var,
-            bg_outer=self.BG_CARD,
-            font=("Meiryo UI", 9, "bold"),
-        )
-        opt_check.pack(fill=tk.X, pady=(0, 10))
-        opt_check.pack_forget()
+        lbl_step_body.pack(fill=tk.BOTH, expand=True, pady=(0, 12))
 
         btn_row = tk.Frame(frame, bg=self.BG_CARD)
         btn_row.pack(fill=tk.X)
 
         def close_demo():
-            if dont_show_again_var.get():
-                self.demo_completed_once = True
-                self.demo_auto_enabled = False
-                self._save_all_ui_state_now()
+            self.demo_completed_once = True
+            self._set_setting("demo_completed_once", "1")
+            self._save_all_ui_state_now()
             self._cleanup_demo_temp_dir()
             dlg.destroy()
 
@@ -4451,6 +4478,7 @@ class MultiTextReplacerApp:
                         pass
                 self.status_msg_var.set("デモ置換完了: 2ファイルを更新しました")
                 self.demo_completed_once = True
+                self._set_setting("demo_completed_once", "1")
 
             if idx + 1 < len(steps):
                 step_idx["cur"] = idx + 1
@@ -4458,8 +4486,6 @@ class MultiTextReplacerApp:
                 lbl_step_title.config(text=t_next)
                 lbl_step_body.config(text=b_next)
                 if step_idx["cur"] == len(steps) - 1:
-                    dont_show_again_var.set(True)
-                    opt_check.pack(fill=tk.X, pady=(0, 10))
                     btn_next.config(text="完了して閉じる")
             else:
                 close_demo()
@@ -4477,7 +4503,7 @@ class MultiTextReplacerApp:
 
         btn_next = RoundedButton(
             btn_row,
-            text="次へ（条件を反映）",
+            text="次へ",
             command=run_step_action,
             bg_outer=self.BG_CARD,
             variant="primary",
@@ -4560,8 +4586,8 @@ class MultiTextReplacerApp:
             font=("Meiryo UI", 9, "bold"),
         ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        if self.beginner_mode and help_topic:
-            self._create_big_help_badge(row, help_topic, bg_outer=self.BG_CARD).pack(side=tk.RIGHT)
+        if help_topic:
+            self._create_big_help_badge(row, help_topic, bg_outer=self.BG_CARD)
 
     def _add_card_divider(self, parent: tk.Widget):
         tk.Frame(parent, height=1, bg=self.BORDER_SOFT).pack(fill=tk.X, padx=12, pady=(5, 4))
@@ -4626,10 +4652,7 @@ class MultiTextReplacerApp:
         tk.Label(
             filter_lbl_row, text="ファイル名フィルタ（拡張子）", anchor="w", bg=self.BG_CARD, fg=self.TEXT_SUB, font=("Meiryo UI", 8)
         ).pack(side=tk.LEFT)
-        if self.beginner_mode:
-            self._create_big_help_badge(filter_lbl_row, "extension", bg_outer=self.BG_CARD).pack(
-                side=tk.RIGHT
-            )
+        self._create_big_help_badge(filter_lbl_row, "extension", bg_outer=self.BG_CARD)
 
         self.filter_var = tk.StringVar(value=self.DEFAULT_FILTER)
         self.filter_field = ModernComboInput(
@@ -4649,10 +4672,7 @@ class MultiTextReplacerApp:
         tk.Label(
             ex_lbl_row, text="除外フォルダ・パターン", anchor="w", bg=self.BG_CARD, fg=self.TEXT_SUB, font=("Meiryo UI", 8)
         ).pack(side=tk.LEFT)
-        if self.beginner_mode:
-            self._create_big_help_badge(ex_lbl_row, "exclude", bg_outer=self.BG_CARD).pack(
-                side=tk.RIGHT
-            )
+        self._create_big_help_badge(ex_lbl_row, "exclude", bg_outer=self.BG_CARD)
 
         self.exclude_var = tk.StringVar(value=self.DEFAULT_EXCLUDE)
         self.exclude_field = ModernComboInput(
@@ -4672,10 +4692,7 @@ class MultiTextReplacerApp:
         tk.Label(
             enc_lbl_row, text="読み込み文字コード", anchor="w", bg=self.BG_CARD, fg=self.TEXT_SUB, font=("Meiryo UI", 8)
         ).pack(side=tk.LEFT)
-        if self.beginner_mode:
-            self._create_big_help_badge(enc_lbl_row, "encoding", bg_outer=self.BG_CARD).pack(
-                side=tk.RIGHT
-            )
+        self._create_big_help_badge(enc_lbl_row, "encoding", bg_outer=self.BG_CARD)
 
         self.encoding_var = tk.StringVar(value=self.DEFAULT_ENCODING)
         self.enc_field = ModernSelectBox(
@@ -4743,10 +4760,7 @@ class MultiTextReplacerApp:
         tk.Label(
             nl_lbl_row, text="保存時の改行コード", anchor="w", bg=self.BG_CARD, fg=self.TEXT_SUB, font=("Meiryo UI", 8)
         ).pack(side=tk.LEFT)
-        if self.beginner_mode:
-            self._create_big_help_badge(nl_lbl_row, "newline", bg_outer=self.BG_CARD).pack(
-                side=tk.RIGHT
-            )
+        self._create_big_help_badge(nl_lbl_row, "newline", bg_outer=self.BG_CARD)
 
         self.newline_var = tk.StringVar(value=self.DEFAULT_NEWLINE)
         self.nl_field = ModernSelectBox(
@@ -4771,10 +4785,7 @@ class MultiTextReplacerApp:
             command=self._on_toggle_preserve_dates_sidebar,
             font=font_norm,
         ).pack(side=tk.LEFT)
-        if self.beginner_mode:
-            self._create_big_help_badge(dates_row, "dates", bg_outer=self.BG_CARD).pack(
-                side=tk.RIGHT
-            )
+        self._create_big_help_badge(dates_row, "dates", bg_outer=self.BG_CARD)
 
         lbl_set_after = tk.Label(
             left_body,
@@ -5408,6 +5419,7 @@ class MultiTextReplacerApp:
             radius=7,
             font=("Meiryo UI", 9, "bold"),
         ).pack(side=tk.RIGHT)
+
     def _refresh_row_stripes(self):
         for idx, item_id in enumerate(self.tree.get_children()):
             tag = "evenrow" if idx % 2 == 0 else "oddrow"
@@ -5448,6 +5460,14 @@ class MultiTextReplacerApp:
             pass
         return None
 
+    def _trigger_text_decorations_after_input(self, widget: tk.Misc):
+        if widget == self.before_text:
+            self._schedule_text_decorations("before", self.before_text)
+            self._schedule_save_texts()
+        elif widget == self.after_text:
+            self._schedule_text_decorations("after", self.after_text)
+            self._schedule_save_texts()
+
     def _bind_shortcuts_and_context_menus(self):
         editable_widgets = [
             self.before_text,
@@ -5468,6 +5488,20 @@ class MultiTextReplacerApp:
                 add="+",
             )
             widget.bind("<KeyPress>", self._on_any_key_for_paren, add="+")
+            widget.bind(
+                "<KeyRelease>",
+                lambda e, w=widget: self._safe_ui_after(
+                    0, self._trigger_text_decorations_after_input, w
+                ),
+                add="+",
+            )
+            widget.bind(
+                "<<Paste>>",
+                lambda e, w=widget: self._safe_ui_after(
+                    20, self._trigger_text_decorations_after_input, w
+                ),
+                add="+",
+            )
 
         self.root.bind("<Control-n>", lambda e: self.new_process())
         self.root.bind("<Control-s>", lambda e: self.save_log())
@@ -5674,6 +5708,7 @@ class MultiTextReplacerApp:
         if w is not None:
             w.focus_set()
             w.event_generate("<<Cut>>")
+            self._safe_ui_after(20, lambda: self._trigger_text_decorations_after_input(w))
 
     def edit_copy(self):
         w = self._get_active_editable_widget()
@@ -5686,12 +5721,14 @@ class MultiTextReplacerApp:
         if w is not None:
             w.focus_set()
             w.event_generate("<<Paste>>")
+            self._safe_ui_after(20, lambda: self._trigger_text_decorations_after_input(w))
 
     def edit_delete(self):
         w = self._get_active_editable_widget()
         if isinstance(w, tk.Text):
             try:
                 w.delete(tk.SEL_FIRST, tk.SEL_LAST)
+                self._trigger_text_decorations_after_input(w)
             except tk.TclError:
                 pass
         elif isinstance(w, tk.Entry):
@@ -6221,7 +6258,6 @@ class MultiTextReplacerApp:
     def _find_incompatible_encoding_chars(
         self, text: str, targets: list[tuple[str, dict]], enc_option: str
     ) -> list[tuple[str, str]]:
-        """置換後テキストが対象ファイルの文字コードでエンコード可能か検証し、非対応文字と文字コード名を返す"""
         if not text:
             return []
         enc_map = {
@@ -6607,7 +6643,6 @@ class MultiTextReplacerApp:
         return os.path.join(safe_drive, clean_tail) if safe_drive else clean_tail
 
     def _handle_backup_write_failure(self, failed_dir: str, exc: OSError) -> str | None:
-        """バックアップ作成失敗時にユーザー領域へ退避するか確認し、代替ルートを返す"""
         user_bk = get_user_backup_dir()
         same_dir = os.path.normcase(os.path.abspath(failed_dir)) == os.path.normcase(
             os.path.abspath(user_bk)
@@ -7250,9 +7285,9 @@ class MultiTextReplacerApp:
     def open_exec_option_dialog(self):
         dlg = tk.Toplevel(self.root)
         dlg.title("設定 - MultiTextReplacer")
-        dlg.geometry("640x920")
+        dlg.geometry("640x880")
         dlg.resizable(True, True)
-        dlg.minsize(560, 540)
+        dlg.minsize(560, 520)
         dlg.configure(bg=self.BG_CARD)
         dlg.transient(self.root)
         dlg.grab_set()
@@ -7283,7 +7318,6 @@ class MultiTextReplacerApp:
         dlg_atime_var = tk.BooleanVar(value=self.preserve_atime_var.get() if init_dates_on else False)
 
         dlg_beginner_var = tk.BooleanVar(value=self.beginner_mode)
-        dlg_demo_auto_var = tk.BooleanVar(value=self.demo_auto_enabled)
         dlg_preview_var = tk.BooleanVar(value=self.preview_before_replace)
         dlg_confirm_search_var = tk.BooleanVar(value=self.confirm_search)
         dlg_confirm_replace_var = tk.BooleanVar(value=self.confirm_replace)
@@ -7463,53 +7497,19 @@ class MultiTextReplacerApp:
 
         tk.Label(
             frame,
-            text="初心者サポート・デモンストレーション案内",
+            text="初心者サポート",
             bg=self.BG_CARD,
             fg=self.TEXT_MAIN,
             font=("Meiryo UI", 9, "bold"),
         ).pack(anchor="w", pady=(0, 3))
 
-        beg_row = tk.Frame(frame, bg=self.BG_CARD)
-        beg_row.pack(fill=tk.X, pady=(0, 2))
         ModernCheckbutton(
-            beg_row,
-            text="初心者モードを有効にする（「？」ヘルプバッジを表示）",
+            frame,
+            text="初心者モードを有効にする（ヘルプバッジを表示）",
             variable=dlg_beginner_var,
             bg_outer=self.BG_CARD,
             font=font_norm,
-        ).pack(side=tk.LEFT)
-        RoundedButton(
-            beg_row,
-            text="ガイド一覧",
-            command=lambda: self.show_beginner_guide_dialog("all"),
-            bg_outer=self.BG_CARD,
-            variant="subtle",
-            width=84,
-            height=24,
-            radius=6,
-            font=("Meiryo UI", 8),
-        ).pack(side=tk.RIGHT)
-
-        demo_row = tk.Frame(frame, bg=self.BG_CARD)
-        demo_row.pack(fill=tk.X, pady=(0, 6))
-        ModernCheckbutton(
-            demo_row,
-            text="初回起動時にデモンストレーションの案内を表示する",
-            variable=dlg_demo_auto_var,
-            bg_outer=self.BG_CARD,
-            font=font_norm,
-        ).pack(side=tk.LEFT)
-        RoundedButton(
-            demo_row,
-            text="今すぐデモ体験",
-            command=lambda: (dlg.destroy(), self.start_interactive_demo()),
-            bg_outer=self.BG_CARD,
-            variant="subtle",
-            width=102,
-            height=24,
-            radius=6,
-            font=("Meiryo UI", 8),
-        ).pack(side=tk.RIGHT)
+        ).pack(fill=tk.X, pady=(0, 6))
 
         tk.Frame(frame, height=1, bg=self.BORDER_SOFT).pack(fill=tk.X, pady=(2, 6))
 
@@ -8201,7 +8201,8 @@ class MultiTextReplacerApp:
                     return
 
             self.beginner_mode = dlg_beginner_var.get()
-            self.demo_auto_enabled = dlg_demo_auto_var.get()
+            self._refresh_beginner_badges()
+
             self.history_limit = int(h_raw)
             self.backup_max_gens = int(g_raw)
             self.editor_font_size = int(fs_raw)
@@ -8300,20 +8301,21 @@ class MultiTextReplacerApp:
             "「ツール」→「一括置換を実行」で一括置換します。\n"
             "（プレビュー自動表示がONの場合は先に差分画面が開きます）\n\n"
             "【デモンストレーションモード】\n"
-            "・『ヘルプ』→『使い方のデモンストレーションを体験...』から、安全なテストフォルダで\n"
-            "  検索〜置換の流れをステップごとに体験できます。\n"
-            "・最後まで体感すると「次回からは自動実行しない」設定も選べます。\n\n"
+            "・初回起動時に案内が表示され、いつでも『ヘルプ』→『使い方のデモンストレーションを体験...』から\n"
+            "  安全なテストフォルダで検索〜置換の流れをステップごとに体験できます。\n\n"
             "【バックアップ・復元】\n"
             "・既定でバックアップが有効になっており、相対パスを維持して「バックアップフォルダ」に保存されます。\n"
             "・「ツール」→「バックアップから復元...」から世代やファイル単位で復元できます。\n\n"
             "【初心者サポート】\n"
-            "・初心者モードON時は各項目横に大きめの「？」バッジが表示され、\n"
-            "  クリックすると対象フォルダ・拡張子・除外・文字コード・改行・日付保持の解説が開きます。\n\n"
+            "・初心者モードON時は各項目横に「ヘルプバッチ」が表示され、\n"
+            "  クリックすると各項目の解説が開きます。\n\n"
             "【表示のカスタマイズ】\n"
             "・シンタックスハイライト：主要プログラム10言語のコード色分けを行えます。\n"
             "・お好みで外部JSON定義ファイルを読み込んで、表示をカスタマイズすることもできます。\n"
             "・文字サイズ調整：設定画面から文字サイズの調節ができます。\n"
-            "・絵文字・特殊文字のカジュアル表示(カラー表示)のON/OFFができます。\n\n"
+            "・絵文字・特殊文字のグラフィカル強調表示のON/OFFができます。\n"
+            "  ※ 絵文字の直接入力はIMEの仕様上うまくいかないため、コピー＆ペースト（コピペ）で\n"
+            "     入力してください。\n\n"
             "【一覧の複数行操作】\n"
             "・Shift + クリック：範囲内のチェックを一括切替\n"
             "・Ctrl + クリック：複数行を選択\n"
