@@ -9,7 +9,7 @@
 ## 動作環境
 
 - **実行ファイル（.exe）:** Windows 10 / Windows 11（64bit）
-- **ソースコード実行:** Python 3.10 以上（Windows 10 / Windows 11 64bit 推奨・追加ライブラリ不要）
+- **ソースコード実行:** Python 3.10 以上（Windows 10 / Windows 11 64bit 推奨・標準ライブラリのみで動作、追加パッケージ不要）
 
 ## 主な機能
 
@@ -25,8 +25,8 @@
 - **書き込み制限エリアへの対応:** 起動時に設置先フォルダおよび `/setting/` フォルダの書き込み権限を検証し、`Program Files` 等の保護領域や書き込みが制限されるフォルダに配置されている場合は、設定やバックアップの既定保存先を自動的にユーザー領域へ切り替えます（テンポラリ領域のパスは除外されます）。
 - **ファイル日時の保持:** 設定に応じて、置換前後の更新日時・作成日時・アクセス日時を保持できます。
 - **シンタックスハイライト・表示カスタマイズ:**
-  - HTML / CSS / Python / JavaScript / TypeScript / JSON / XML / SQL / PHP / Shell の主要10言語に対応
-  - 外部 JSON 定義ファイルによる構文ルールの追加・拡張・上書きに対応
+  - 標準10言語に対応（HTML / CSS / Python / JavaScript / TypeScript / JSON / XML / SQL / PHP / Shell）
+  - 外部 JSON 定義ファイルによる構文ルールの追加・拡張・上書きに対応（別途 `examples/syntax_specs.example.json` に10言語分のサンプルを収録）
 
 ## 外部シンタックス定義ファイルとサンプルデータについて
 
@@ -34,7 +34,7 @@
 
 ### サンプルデータの同梱
 
-`examples/syntax_specs.example.json` に、10言語分のサンプル定義データを用意しています。
+標準10言語とは別に、`examples/syntax_specs.example.json` に10言語分のサンプル定義データを用意しています。
 
 収録言語：
 
