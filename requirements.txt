@@ -5,15 +5,13 @@
 # 動作環境: Python 3.10 以上（Windows 10 / Windows 11 64bit 推奨）
 # 実行ファイル（.exe）対応OS: Windows 10 / Windows 11（64bit）
 #
-# 本アプリケーションは Python 標準ライブラリ（tkinter, sqlite3, ctypes 等）のみで動作します。
-# 実行にあたって追加の外部パッケージ（pip install）は不要です。
-#
+# 本アプリケーションは Python 標準ライブラリのみを使用します（追加パッケージ不要）。
+
 # ----------------------------------------------------------------------
 # 実行ファイル（.exe）へビルドする場合のコマンド例（任意）
 # ----------------------------------------------------------------------
+# [Nuitka を使用する場合]
+# python -m nuitka --standalone --onefile --enable-plugin=tk-inter --windows-console-mode=disable --windows-icon-from-ico=app.ico --include-data-files=app.ico=app.ico MultiTextReplacer.py
+#
 # [PyInstaller を使用する場合]
 # pyinstaller --noconsole --onefile --icon=app.ico --add-data "app.ico;." MultiTextReplacer.py
-#
-# [Nuitka を使用する場合]
-# python -m nuitka --standalone --onefile --enable-plugin=tk-inter --windows-console-mode=disable --windows-icon-from-ico=app.ico --include-data-file=app.ico=app.ico MultiTextReplacer.py
-```[cite: 3, 7]
