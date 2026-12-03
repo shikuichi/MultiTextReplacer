@@ -1,4 +1,4 @@
- MultiTextReplacer
+# MultiTextReplacer
 
 複数のテキストファイル・ソースコードに対して、複数行テキストの一括検索・置換を安全に実行できるデスクトップツール（Tkinter / Python）です。
 
