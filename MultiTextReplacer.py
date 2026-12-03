@@ -1,5 +1,5 @@
 # Application: MultiTextReplacer - 複数行テキスト一括置換
-# Version: 1.0.0.2
+# Version: 1.0.0.3
 # Copyright (c) 2016-2026 しくいちの散歩道
 # License: GNU General Public License v3 (GNUv3)
 # Repository: https://github.com/shikuichi/MultiTextReplacer
@@ -8,6 +8,7 @@
 
 DEVELOPMENT_STATUS = "archived"  # 開発終了済み（現状渡し・各自改変可）
 
+import queue
 import copy
 import csv
 import ctypes
@@ -40,6 +41,112 @@ _CONFIG_BASENAME = "multitext_replacer_config"
 _LOCATOR_FILENAME = "storage_location.db"
 _DEFAULT_SETTING_DIRNAME = "setting"
 
+# Windows WM_DROPFILES constants & WNDPROC signature
+_WM_DROPFILES = 0x0233
+_GWL_WNDPROC = -4
+_WNDPROC = ctypes.WINFUNCTYPE(
+    ctypes.c_ssize_t,
+    wintypes.HWND,
+    ctypes.c_uint,
+    wintypes.WPARAM,
+    wintypes.LPARAM,
+)
+
+
+def _install_dropfiles_hook(
+    widget: tk.Misc,
+    kind: str,
+    on_drop_callback,
+    keepalive_refs: list,
+) -> bool:
+    """指定ウィジェットに WM_DROPFILES を登録し、実処理はメインスレッド側へ安全に委譲する"""
+    if sys.platform != "win32":
+        return False
+    try:
+        widget.update_idletasks()
+        hwnd = wintypes.HWND(widget.winfo_id())
+        if not hwnd:
+            return False
+
+        shell32 = ctypes.windll.shell32
+        user32 = ctypes.windll.user32
+
+        shell32.DragQueryFileW.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_uint,
+            wintypes.LPWSTR,
+            ctypes.c_uint,
+        ]
+        shell32.DragQueryFileW.restype = ctypes.c_uint
+        shell32.DragFinish.argtypes = [wintypes.HANDLE]
+        shell32.DragFinish.restype = None
+        shell32.DragAcceptFiles.argtypes = [wintypes.HWND, wintypes.BOOL]
+        shell32.DragAcceptFiles.restype = None
+
+        set_wndproc = getattr(user32, "SetWindowLongPtrW", None) or user32.SetWindowLongW
+        call_wndproc = getattr(user32, "CallWindowProcW", None) or user32.CallWindowProcW
+        set_wndproc.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+        set_wndproc.restype = ctypes.c_ssize_t
+        call_wndproc.argtypes = [
+            ctypes.c_ssize_t,
+            wintypes.HWND,
+            ctypes.c_uint,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        ]
+        call_wndproc.restype = ctypes.c_ssize_t
+
+        shell32.DragAcceptFiles(hwnd, True)
+
+        pending_drops: queue.Queue[int] = queue.Queue()
+        prev_wndproc = {"ptr": 0}
+        top_win = widget.winfo_toplevel()
+
+        def _drain_pending_drops():
+            while not pending_drops.empty():
+                try:
+                    raw_hdrop = pending_drops.get_nowait()
+                except queue.Empty:
+                    break
+
+                hdrop = wintypes.HANDLE(raw_hdrop)
+                dropped: list[str] = []
+                try:
+                    count = shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
+                    for idx in range(count):
+                        buf_len = shell32.DragQueryFileW(hdrop, idx, None, 0)
+                        if buf_len > 0:
+                            buf = ctypes.create_unicode_buffer(buf_len + 1)
+                            copied = shell32.DragQueryFileW(hdrop, idx, buf, buf_len + 1)
+                            if copied > 0 and buf.value.strip():
+                                dropped.append(os.path.normpath(buf.value.strip()))
+                finally:
+                    shell32.DragFinish(hdrop)
+
+                if dropped and callable(on_drop_callback):
+                    on_drop_callback(dropped, kind)
+
+        def _wnd_proc(h_wnd, msg, w_param, l_param):
+            if msg == _WM_DROPFILES:
+                try:
+                    pending_drops.put_nowait(int(w_param))
+                    top_win.after(1, _drain_pending_drops)
+                except Exception:
+                    pass
+                return 0
+
+            return call_wndproc(prev_wndproc["ptr"], h_wnd, msg, w_param, l_param)
+
+        c_proc = _WNDPROC(_wnd_proc)
+        old_proc = set_wndproc(hwnd, _GWL_WNDPROC, ctypes.cast(c_proc, ctypes.c_void_p).value or 0)
+        if not old_proc:
+            return False
+        prev_wndproc["ptr"] = old_proc
+        keepalive_refs.append((c_proc, pending_drops))
+        return True
+    except Exception:
+        return False
+
 # Pattern for emoji, supplementary plane, and environment-sensitive characters
 _EMOJI_PATTERN = re.compile(
     "["
@@ -50,6 +157,44 @@ _EMOJI_PATTERN = re.compile(
     "]",
     flags=re.UNICODE,
 )
+
+# Machine-dependent character pattern (converted only when explicitly enabled & confirmed)
+_DEPENDENT_CHAR_PATTERN = re.compile(
+    "["
+    "\u2460-\u2473"
+    "\u3251-\u325F"
+    "\u32B1-\u32BF"
+    "\u2160-\u216B"
+    "\u2170-\u217B"
+    "\u3300-\u33FF"
+    "\uFFE2\uFFE5\uFFE6"
+    "\u9AD9\u5D0E\u798B\u5165\u52DD\u5358\u53F6\u568E"
+    "]"
+)
+
+
+def find_machine_dependent_chars(text: str) -> list[str]:
+    """機種依存文字を重複なしで抽出"""
+    if not text:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    for ch in _DEPENDENT_CHAR_PATTERN.findall(text):
+        if ch not in seen:
+            seen.add(ch)
+            found.append(ch)
+    return found
+
+
+def convert_dependent_chars_to_entities(text: str, targets: list[str] | None = None) -> str:
+    """指定文字（または検出された機種依存文字）を数値文字実体参照（&#コード;）へ変換"""
+    if not text:
+        return text
+    target_set = set(targets) if targets is not None else set(find_machine_dependent_chars(text))
+    if not target_set:
+        return text
+    return "".join(f"&#{ord(ch)};" if ch in target_set else ch for ch in text)
+
 
 # Built-in syntax highlight definitions for 10 major languages
 CUSTOM_SYNTAX_SPECS: dict[str, dict] = {
@@ -454,6 +599,110 @@ def apply_titlebar_color(win: tk.Misc, hex_color: str = "#ffffff"):
     except Exception:
         pass
 
+def _install_dropfiles_hook(
+    widget: tk.Misc,
+    kind: str,
+    on_drop_callback,
+    keepalive_refs: list,
+) -> bool:
+    """指定ウィジェットに WM_DROPFILES を登録し、PyGILState で安全にメインスレッドへ委譲する"""
+    if sys.platform != "win32":
+        return False
+    try:
+        widget.update_idletasks()
+        hwnd = wintypes.HWND(widget.winfo_id())
+        if not hwnd:
+            return False
+
+        shell32 = ctypes.windll.shell32
+        user32 = ctypes.windll.user32
+        pyapi = ctypes.pythonapi
+
+        pyapi.PyGILState_Ensure.argtypes = []
+        pyapi.PyGILState_Ensure.restype = ctypes.c_int
+        pyapi.PyGILState_Release.argtypes = [ctypes.c_int]
+        pyapi.PyGILState_Release.restype = None
+
+        shell32.DragQueryFileW.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_uint,
+            wintypes.LPWSTR,
+            ctypes.c_uint,
+        ]
+        shell32.DragQueryFileW.restype = ctypes.c_uint
+        shell32.DragFinish.argtypes = [wintypes.HANDLE]
+        shell32.DragFinish.restype = None
+        shell32.DragAcceptFiles.argtypes = [wintypes.HWND, wintypes.BOOL]
+        shell32.DragAcceptFiles.restype = None
+
+        set_wndproc = getattr(user32, "SetWindowLongPtrW", None) or user32.SetWindowLongW
+        call_wndproc = getattr(user32, "CallWindowProcW", None) or user32.CallWindowProcW
+        set_wndproc.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+        set_wndproc.restype = ctypes.c_ssize_t
+        call_wndproc.argtypes = [
+            ctypes.c_ssize_t,
+            wintypes.HWND,
+            ctypes.c_uint,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        ]
+        call_wndproc.restype = ctypes.c_ssize_t
+
+        shell32.DragAcceptFiles(hwnd, True)
+
+        pending_drops: queue.Queue[int] = queue.Queue()
+        prev_wndproc = {"ptr": 0}
+        top_win = widget.winfo_toplevel()
+
+        def _drain_pending_drops():
+            while not pending_drops.empty():
+                try:
+                    raw_hdrop = pending_drops.get_nowait()
+                except queue.Empty:
+                    break
+
+                hdrop = wintypes.HANDLE(raw_hdrop)
+                dropped: list[str] = []
+                try:
+                    count = shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
+                    for idx in range(count):
+                        buf_len = shell32.DragQueryFileW(hdrop, idx, None, 0)
+                        if buf_len > 0:
+                            buf = ctypes.create_unicode_buffer(buf_len + 1)
+                            copied = shell32.DragQueryFileW(hdrop, idx, buf, buf_len + 1)
+                            if copied > 0 and buf.value.strip():
+                                dropped.append(os.path.normpath(buf.value.strip()))
+                finally:
+                    shell32.DragFinish(hdrop)
+
+                if dropped and callable(on_drop_callback):
+                    on_drop_callback(dropped, kind)
+
+        def _wnd_proc(h_wnd, msg, w_param, l_param):
+            gstate = pyapi.PyGILState_Ensure()
+            try:
+                if msg == _WM_DROPFILES:
+                    try:
+                        pending_drops.put_nowait(int(w_param))
+                        top_win.after(1, _drain_pending_drops)
+                    except Exception:
+                        pass
+                    return 0
+
+                return call_wndproc(prev_wndproc["ptr"], h_wnd, msg, w_param, l_param)
+            finally:
+                pyapi.PyGILState_Release(gstate)
+
+        c_proc = _WNDPROC(_wnd_proc)
+        old_proc = set_wndproc(hwnd, _GWL_WNDPROC, ctypes.cast(c_proc, ctypes.c_void_p).value or 0)
+        if not old_proc:
+            return False
+        prev_wndproc["ptr"] = old_proc
+        keepalive_refs.append((c_proc, pending_drops))
+        return True
+    except Exception:
+        return False
+
 
 class AntiAliasedCornerCache:
     """スーパーサンプリングで滑らかな角丸パーツを生成・保持"""
@@ -472,28 +721,36 @@ class AntiAliasedCornerCache:
         b = max(0, min(255, int(round(rgb[2]))))
         return f"#{r:02x}{g:02x}{b:02x}"
 
+    @staticmethod
+    def _interp_id(master: tk.Misc | None) -> int:
+        target = master if master is not None else tk._default_root
+        if target is not None:
+            try:
+                return id(target.tk)
+            except Exception:
+                return id(target)
+        return 0
+
     @classmethod
-    def get_corners(
+    def _build_corners(
         cls,
         bg_outer: str,
         bg_inner: str,
         border_color: str,
         radius: int,
         border_width: float = 1.0,
+        master: tk.Misc | None = None,
     ) -> dict[str, tk.PhotoImage]:
-        key = (bg_outer, bg_inner, border_color, radius, round(border_width, 2))
-        if key in cls._cache:
-            return cls._cache[key]
-
         r = max(2, int(radius))
         c_out = cls._hex_to_rgb(bg_outer)
         c_in = cls._hex_to_rgb(bg_inner)
         c_bd = cls._hex_to_rgb(border_color) if border_color else c_in
 
-        img_nw = tk.PhotoImage(width=r, height=r)
-        img_ne = tk.PhotoImage(width=r, height=r)
-        img_sw = tk.PhotoImage(width=r, height=r)
-        img_se = tk.PhotoImage(width=r, height=r)
+        img_kw = {"master": master} if master is not None else {}
+        img_nw = tk.PhotoImage(width=r, height=r, **img_kw)
+        img_ne = tk.PhotoImage(width=r, height=r, **img_kw)
+        img_sw = tk.PhotoImage(width=r, height=r, **img_kw)
+        img_se = tk.PhotoImage(width=r, height=r, **img_kw)
 
         sub_offsets = [0.125, 0.375, 0.625, 0.875]
         inner_r = max(0.0, float(r) - border_width)
@@ -533,7 +790,44 @@ class AntiAliasedCornerCache:
             img_sw.put("{" + " ".join(row_sw) + "}", to=(0, r - 1 - y))
             img_se.put("{" + " ".join(row_se) + "}", to=(0, r - 1 - y))
 
-        result = {"nw": img_nw, "ne": img_ne, "sw": img_sw, "se": img_se}
+        return {"nw": img_nw, "ne": img_ne, "sw": img_sw, "se": img_se}
+
+    @classmethod
+    def get_corners(
+        cls,
+        bg_outer: str,
+        bg_inner: str,
+        border_color: str,
+        radius: int,
+        border_width: float = 1.0,
+        master: tk.Misc | None = None,
+    ) -> dict[str, tk.PhotoImage]:
+        iid = cls._interp_id(master)
+        key = (iid, bg_outer, bg_inner, border_color, radius, round(border_width, 2))
+        if key in cls._cache:
+            return cls._cache[key]
+
+        result = cls._build_corners(
+            bg_outer, bg_inner, border_color, radius, border_width=border_width, master=master
+        )
+        cls._cache[key] = result
+        return result
+
+    @classmethod
+    def rebuild_corners(
+        cls,
+        bg_outer: str,
+        bg_inner: str,
+        border_color: str,
+        radius: int,
+        border_width: float = 1.0,
+        master: tk.Misc | None = None,
+    ) -> dict[str, tk.PhotoImage]:
+        iid = cls._interp_id(master)
+        key = (iid, bg_outer, bg_inner, border_color, radius, round(border_width, 2))
+        result = cls._build_corners(
+            bg_outer, bg_inner, border_color, radius, border_width=border_width, master=master
+        )
         cls._cache[key] = result
         return result
 
@@ -558,7 +852,7 @@ def draw_smooth_rounded_box(
     bw = max(0, int(border_width))
     bd = border_color if (border_color and bw > 0) else bg_inner
     corners = AntiAliasedCornerCache.get_corners(
-        bg_outer, bg_inner, bd, r, border_width=float(bw)
+        bg_outer, bg_inner, bd, r, border_width=float(bw), master=canvas
     )
 
     canvas.create_rectangle(
@@ -581,10 +875,20 @@ def draw_smooth_rounded_box(
             width - bw, r, width, height - r, fill=bd, outline="", width=0, tags=tag
         )
 
-    canvas.create_image(0, 0, image=corners["nw"], anchor="nw", tags=tag)
-    canvas.create_image(width - r, 0, image=corners["ne"], anchor="nw", tags=tag)
-    canvas.create_image(0, height - r, image=corners["sw"], anchor="nw", tags=tag)
-    canvas.create_image(width - r, height - r, image=corners["se"], anchor="nw", tags=tag)
+    try:
+        canvas.create_image(0, 0, image=corners["nw"], anchor="nw", tags=tag)
+        canvas.create_image(width - r, 0, image=corners["ne"], anchor="nw", tags=tag)
+        canvas.create_image(0, height - r, image=corners["sw"], anchor="nw", tags=tag)
+        canvas.create_image(width - r, height - r, image=corners["se"], anchor="nw", tags=tag)
+    except tk.TclError:
+        corners = AntiAliasedCornerCache.rebuild_corners(
+            bg_outer, bg_inner, bd, r, border_width=float(bw), master=canvas
+        )
+        canvas.create_image(0, 0, image=corners["nw"], anchor="nw", tags=tag)
+        canvas.create_image(width - r, 0, image=corners["ne"], anchor="nw", tags=tag)
+        canvas.create_image(0, height - r, image=corners["sw"], anchor="nw", tags=tag)
+        canvas.create_image(width - r, height - r, image=corners["se"], anchor="nw", tags=tag)
+
 
 class ModernScrollbar(tk.Canvas):
     """矢印ボタンのないピル型スクロールバー"""
@@ -731,7 +1035,7 @@ class ModernScrollbar(tk.Canvas):
             bh = max(8, t_end - t_start)
             r = bw // 2
             corners = AntiAliasedCornerCache.get_corners(
-                self.bg_track, color, color, r, border_width=0.0
+                self.bg_track, color, color, r, border_width=0.0, master=self
             )
             x1 = inset
             x2 = x1 + bw
@@ -748,7 +1052,7 @@ class ModernScrollbar(tk.Canvas):
             bw = max(8, t_end - t_start)
             r = bh // 2
             corners = AntiAliasedCornerCache.get_corners(
-                self.bg_track, color, color, r, border_width=0.0
+                self.bg_track, color, color, r, border_width=0.0, master=self
             )
             x1 = t_start
             x2 = x1 + bw
@@ -1145,7 +1449,7 @@ class ModernCheckbutton(tk.Canvas):
             text_fg = "#0f172a"
 
         corners = AntiAliasedCornerCache.get_corners(
-            self.bg_outer, fill, bd, r, border_width=float(bw)
+            self.bg_outer, fill, bd, r, border_width=float(bw), master=self
         )
 
         self.create_rectangle(x1 + r, y1 + bw, x2 - r, y2 - bw, fill=fill, outline="", width=0)
@@ -2114,6 +2418,7 @@ class MultiTextReplacerApp:
     DEFAULT_SYNTAX_LANG = "HTML"
     DEFAULT_SYNTAX_EXT_PATH = ""
     DEFAULT_SPECIAL_GLYPH_ENABLED = "1"
+    DEFAULT_ENTITY_CONVERT_ENABLED = "0"
     DEFAULT_EDITOR_FONT_SIZE = 10
     DEFAULT_STORAGE_FORMAT = "db"
     DEFAULT_CUSTOM_STORAGE_PATH = ""
@@ -2153,20 +2458,21 @@ class MultiTextReplacerApp:
             return
 
         editing_note = (
-            "\n※ 現在テキスト編集中・入力中の内容がある場合、デモンストレーションを\n"
+            "\n※ 現在テキスト編集中・入力中の内容がある場合、レクチャーモードを\n"
             "   開始すると作業中の入力内容は上書き・消去されます。\n"
             if self._has_active_editor_work()
-            else "\n※ デモンストレーションを開始すると、画面上の入力欄や条件は\n"
+            else "\n※ レクチャーモードを開始すると、画面上の入力欄や条件は\n"
             "   サンプル内容に上書きされます（作業中の入力内容は消去されます）。\n"
         )
 
         wants_demo = ModernDialog.ask_yes_no(
             self.root,
-            "初回デモンストレーションのご案内",
-            "安全なテスト用フォルダを使い、検索から一括置換までの流れを\n"
-            "デモンストレーションで実演します。開始しますか？\n"
+            "レクチャーモードのご案内",
+            "このアプリの基本操作や使い方を案内するレクチャーモードです。\n"
+            "安全な練習用フォルダを使って、検索から一括置換までの流れを\n"
+            "順番に体験できます。レクチャーモードを開始しますか？\n"
             f"{editing_note}\n"
-            "※「ヘルプ」＞「使い方のデモンストレーションを体験...」から\n"
+            "※「ヘルプ」＞「レクチャーモード」から\n"
             " いつでも再実行できます。",
             confirm_text="開始する",
             cancel_text="今はしない",
@@ -2218,6 +2524,7 @@ class MultiTextReplacerApp:
         self._last_editable_widget: tk.Misc | None = None
         self._is_syncing_scroll = False
         self._last_tree_width: int | None = None
+        self._dnd_wndprocs: list = []
 
         self.stop_event = threading.Event()
         self.is_running = False
@@ -2245,6 +2552,7 @@ class MultiTextReplacerApp:
         self.syntax_ext_file_path = self.DEFAULT_SYNTAX_EXT_PATH
         self.active_syntax_specs: dict[str, dict] = copy.deepcopy(CUSTOM_SYNTAX_SPECS)
         self.special_glyph_enabled = True
+        self.entity_convert_enabled = False
         self.editor_font_size = self.DEFAULT_EDITOR_FONT_SIZE
         self.preview_before_replace = True
         self.confirm_search = True
@@ -2273,6 +2581,7 @@ class MultiTextReplacerApp:
         self._apply_visible_columns()
         self._restore_ui_state()
         self._bind_shortcuts_and_context_menus()
+        self._enable_drag_and_drop()
         self._load_history_to_combos()
         self._refresh_undo_redo_buttons()
         self._apply_text_decorations_all()
@@ -2960,6 +3269,9 @@ class MultiTextReplacerApp:
         self.special_glyph_enabled = (
             self._get_setting("special_glyph_enabled", self.DEFAULT_SPECIAL_GLYPH_ENABLED) == "1"
         )
+        self.entity_convert_enabled = (
+            self._get_setting("entity_convert_enabled", self.DEFAULT_ENTITY_CONVERT_ENABLED) == "1"
+        )
         fs_str = self._get_setting("editor_font_size", str(self.DEFAULT_EDITOR_FONT_SIZE))
         if fs_str.isdigit() and 8 <= int(fs_str) <= 24:
             self.editor_font_size = int(fs_str)
@@ -3564,6 +3876,7 @@ class MultiTextReplacerApp:
             "syntax_language": self.syntax_language,
             "syntax_ext_file_path": safe_syn_ext,
             "special_glyph_enabled": "1" if self.special_glyph_enabled else "0",
+            "entity_convert_enabled": "1" if self.entity_convert_enabled else "0",
             "editor_font_size": str(self.editor_font_size),
         }
 
@@ -3661,7 +3974,7 @@ class MultiTextReplacerApp:
 
         tk.Label(
             frame,
-            text="どこまでのファイル日付を保持しますか？",
+            text="どの項目の日時を保持しますか？",
             bg=self.BG_CARD,
             fg=self.TEXT_MAIN,
             font=("Meiryo UI", 9, "bold"),
@@ -4112,7 +4425,7 @@ class MultiTextReplacerApp:
                 [
                     {"label": "操作ガイド(H)", "accelerator": "F1", "command": self.show_help_dialog},
                     {
-                        "label": "使い方のデモンストレーションを体験...",
+                        "label": "レクチャーモード",
                         "command": self.start_interactive_demo,
                     },
                     {"type": "separator"},
@@ -4259,30 +4572,6 @@ class MultiTextReplacerApp:
             title, body = guides[topic]
             ModernDialog.show_info(self.root, title, body)
 
-    def _prompt_startup_demo(self):
-        if not self._is_ui_alive() or self.is_running:
-            return
-        if not self.is_first_run or self.demo_completed_once:
-            return
-
-        wants_demo = ModernDialog.ask_yes_no(
-            self.root,
-            "初回デモンストレーションのご案内",
-            "安全なテスト用フォルダを使い、検索から一括置換までの流れを\n"
-            "デモンストレーションで実演します。開始しますか？\n\n"
-            "※「ヘルプ」＞「使い方のデモンストレーションを体験...」から\n"
-            " いつでも再実行できます。",
-            confirm_text="開始する",
-            cancel_text="今はしない",
-            variant="primary",
-        )
-        if wants_demo:
-            self.start_interactive_demo()
-        else:
-            self.demo_completed_once = True
-            self._set_setting("demo_completed_once", "1")
-            self._save_all_ui_state_now()
-
     def _cleanup_demo_temp_dir(self):
         if self._demo_temp_dir and os.path.isdir(self._demo_temp_dir):
             try:
@@ -4330,7 +4619,7 @@ class MultiTextReplacerApp:
     def start_interactive_demo(self, skip_editing_confirm: bool = False):
         if self.is_running:
             ModernDialog.show_warning(
-                self.root, "確認", "他の処理を実行中のためデモを開始できません。"
+                self.root, "確認", "他の処理を実行中のためレクチャーモードを開始できません。"
             )
             return
 
@@ -4339,7 +4628,7 @@ class MultiTextReplacerApp:
                 self.root,
                 "入力内容の確認",
                 "現在テキスト編集中・入力中の内容があります。\n"
-                "デモンストレーションモードに入ると、作業中の入力内容は\n"
+                "レクチャーモードを開始すると、作業中の入力内容は\n"
                 "上書き・消去されますが、開始しますか？",
                 confirm_text="開始する",
                 cancel_text="キャンセル",
@@ -4350,10 +4639,10 @@ class MultiTextReplacerApp:
 
         sample_dir = self._prepare_demo_sample_dir()
         search_sample = "旧ブランド名"
-        replace_sample = "新ブランド名（お試し置換済）"
+        replace_sample = "新ブランド名（レクチャー置換済）"
 
         dlg = tk.Toplevel(self.root)
-        dlg.title("デモンストレーションモード - ステップ体験")
+        dlg.title("レクチャーモード - ステップ体験")
         dlg.geometry("560x360")
         dlg.resizable(False, False)
         dlg.configure(bg=self.BG_CARD)
@@ -4365,10 +4654,11 @@ class MultiTextReplacerApp:
 
         steps = [
             (
-                "STEP 1 / 4：お試し用の準備ができました",
+                "STEP 1 / 4：レクチャーモード（練習用データの準備）",
+                f"レクチャーモードでは、実際の操作手順をステップごとに案内します。\n"
                 f"練習用のフォルダとサンプルファイルを一時的に作成しました。\n"
                 f"（パソコンの大切なデータは書き換わらないのでご安心ください）\n\n"
-                f"・お試しフォルダ: {sample_dir}\n"
+                f"・練習用フォルダ: {sample_dir}\n"
                 f"・検索する言葉: 「{search_sample}」\n"
                 f"・置き換える言葉: 「{replace_sample}」\n"
                 f"※サブフォルダ（pages/）も対象にし、不要なフォルダ（node_modules/）は自動でスキップします。\n\n"
@@ -4387,11 +4677,11 @@ class MultiTextReplacerApp:
                 "一覧の状態が「置換済」に変わるのをぜひ確認してみてください。",
             ),
             (
-                "STEP 4 / 4：お試し体験完了！",
+                "STEP 4 / 4：レクチャー完了！",
                 "お疲れさまでした！一連の基本操作はこれでバッチリです。\n\n"
                 "💡 実際に使うときのポイント\n"
                 "・大切なファイルを書き換える前に、対象フォルダと「置換前プレビュー」を必ず確認しましょう。\n"
-                "・もう一度試したいときは、いつでも「ヘルプ」→「使い方のデモンストレーションを体験...」からやり直せます。",
+                "・もう一度確認したいときは、いつでも「ヘルプ」→「レクチャーモード」からやり直せます。",
             ),
         ]
 
@@ -4462,7 +4752,7 @@ class MultiTextReplacerApp:
                     "utf-8",
                     "LF",
                 )
-                self.status_msg_var.set("デモ検索完了: 2ファイル（合計3箇所）を抽出しました")
+                self.status_msg_var.set("レクチャー検索完了: 2ファイル（合計3箇所）を抽出しました")
             elif idx == 2:
                 for iid, info in self.item_data.items():
                     fp = info["full_path"]
@@ -4476,7 +4766,7 @@ class MultiTextReplacerApp:
                         self.tree.item(iid, values=vals)
                     except OSError:
                         pass
-                self.status_msg_var.set("デモ置換完了: 2ファイルを更新しました")
+                self.status_msg_var.set("レクチャー置換完了: 2ファイルを更新しました")
                 self.demo_completed_once = True
                 self._set_setting("demo_completed_once", "1")
 
@@ -5518,6 +5808,191 @@ class MultiTextReplacerApp:
         ):
             other_w.bind("<FocusIn>", lambda e: self._apply_auto_sizer("equal"), add="+")
 
+    def _enable_drag_and_drop(self):
+        """対象フォルダ欄・テキスト欄・抽出ファイル一覧への Windows D&D (WM_DROPFILES) を有効化"""
+        if not hasattr(self, "_dnd_wndprocs"):
+            self._dnd_wndprocs = []
+
+        drop_targets: list[tuple[tk.Misc, str]] = [
+            (self.dir_field.entry, "dir"),
+            (self.before_text, "before_text"),
+            (self.after_text, "after_text"),
+            (self.tree, "tree"),
+        ]
+
+        for widget, kind in drop_targets:
+            _install_dropfiles_hook(
+                widget=widget,
+                kind=kind,
+                on_drop_callback=self._handle_dropped_paths,
+                keepalive_refs=self._dnd_wndprocs,
+            )
+
+    def _maybe_convert_dependent_entities(
+        self, text: str, context_label: str, parent_win: tk.Misc | None = None
+    ) -> str:
+        """設定有効時のみ機種依存文字を検出し、ダイアログ確認後に文字実体参照へ変換"""
+        if not self.entity_convert_enabled or not text:
+            return text
+        found = find_machine_dependent_chars(text)
+        if not found:
+            return text
+
+        host = parent_win or self.root
+        sample_disp = "、".join(
+            f"「{ch}」(U+{ord(ch):04X} -> &#{ord(ch)};)" for ch in found[:8]
+        )
+        more_note = f"\n（ほか {len(found) - 8} 文字）" if len(found) > 8 else ""
+        should_convert = ModernDialog.ask_yes_no(
+            host,
+            "機種依存文字の文字実体参照変換",
+            f"{context_label}に機種依存文字が含まれています。\n"
+            f"文字実体参照（&#数値;）へ変換しますか？\n\n"
+            f"※ 変換すると元の文字表記から数値参照に変わるため、\n"
+            f"   表示や検索文字列の一致に影響する場合があります。\n\n"
+            f"該当文字:\n{sample_disp}{more_note}",
+            confirm_text="実体参照に変換",
+            cancel_text="変換しない",
+            variant="primary",
+        )
+        if not should_convert:
+            return text
+        return convert_dependent_chars_to_entities(text, found)
+
+    def _handle_dropped_paths(self, paths: list[str], kind: str):
+        if not paths or self.is_running:
+            return
+        first = paths[0]
+
+        if kind == "dir":
+            folder = first if os.path.isdir(first) else os.path.dirname(first)
+            if folder and os.path.isdir(folder):
+                norm_dir = os.path.normpath(folder)
+                if not ModernDialog.ask_yes_no(
+                    self.root,
+                    "対象フォルダの変更確認",
+                    f"以下のフォルダを検索対象フォルダに設定しますか？\n\n{norm_dir}",
+                    confirm_text="設定する",
+                    cancel_text="キャンセル",
+                    variant="primary",
+                ):
+                    return
+                self.dir_var.set(norm_dir)
+                self._add_history("dir", norm_dir)
+                self._load_history_to_combos()
+                self._schedule_save_layout()
+                self.status_msg_var.set(f"D&D で対象フォルダを指定しました: {norm_dir}")
+            return
+
+        if kind in ("before_text", "after_text"):
+            target_txt = self.before_text if kind == "before_text" else self.after_text
+            target_label = (
+                "検索するテキスト" if kind == "before_text" else "置き換えるテキスト"
+            )
+            if os.path.isfile(first):
+                fname = os.path.basename(first)
+                has_existing = bool(target_txt.get("1.0", "end-1c").strip())
+                overwrite_note = (
+                    "\n※ 現在の入力内容は上書きされます。" if has_existing else ""
+                )
+                if not ModernDialog.ask_yes_no(
+                    self.root,
+                    "テキスト読込の確認",
+                    f"「{target_label}」に以下のファイルを読み込みますか？{overwrite_note}\n\n"
+                    f"・ファイル名: {fname}\n"
+                    f"・パス: {os.path.normpath(first)}",
+                    confirm_text="読み込む",
+                    cancel_text="キャンセル",
+                    variant="primary",
+                ):
+                    return
+                content, _ = self._read_file_with_encoding(first, "自動判別")
+                if content is not None:
+                    content = self._maybe_convert_dependent_entities(
+                        content, f"ドロップされたファイル「{fname}」"
+                    )
+                    self._replace_text_widget_content(target_txt, content)
+                    self.status_msg_var.set(
+                        f"D&D でテキストを読み込みました: {fname}"
+                    )
+                else:
+                    ModernDialog.show_error(
+                        self.root, "エラー", "ドロップされたファイルの文字コードを判別できませんでした。"
+                    )
+            return
+
+        dir_candidates = [os.path.normpath(p) for p in paths if os.path.isdir(p)]
+        file_candidates = [os.path.normpath(p) for p in paths if os.path.isfile(p)]
+
+        if dir_candidates and not file_candidates:
+            norm_dir = dir_candidates[0]
+            if not ModernDialog.ask_yes_no(
+                self.root,
+                "対象フォルダの変更確認",
+                f"以下のフォルダを検索対象フォルダに設定しますか？\n\n{norm_dir}",
+                confirm_text="設定する",
+                cancel_text="キャンセル",
+                variant="primary",
+            ):
+                return
+            self.dir_var.set(norm_dir)
+            self._add_history("dir", norm_dir)
+            self._load_history_to_combos()
+            self._schedule_save_layout()
+            self.status_msg_var.set(f"D&D で対象フォルダを指定しました: {norm_dir}")
+            return
+
+        if file_candidates:
+            preview_names = "\n".join(
+                f"・{os.path.basename(p)}" for p in file_candidates[:8]
+            )
+            more_note = (
+                f"\n（ほか {len(file_candidates) - 8} 件）"
+                if len(file_candidates) > 8
+                else ""
+            )
+            if not ModernDialog.ask_yes_no(
+                self.root,
+                "抽出ファイル追加の確認",
+                f"以下の {len(file_candidates)} 件のファイルを「抽出ファイル一覧」に追加しますか？\n\n"
+                f"{preview_names}{more_note}",
+                confirm_text="追加する",
+                cancel_text="キャンセル",
+                variant="primary",
+            ):
+                return
+
+            added = 0
+            enc_opt = self.encoding_var.get()
+            norm_search = (
+                self.before_text.get("1.0", "end-1c")
+                .replace("\r\n", "\n")
+                .replace("\r", "\n")
+            )
+            for p in file_candidates:
+                content, det_enc = self._read_file_with_encoding(p, enc_opt)
+                if content is not None and det_enc is not None:
+                    norm_content = content.replace("\r\n", "\n").replace("\r", "\n")
+                    hit_cnt = norm_content.count(norm_search) if norm_search else 0
+                    nl_lbl = self._newline_label(self._detect_original_newline(content))
+                    try:
+                        st = os.stat(p)
+                        meta = {"mtime_ns": st.st_mtime_ns, "size": st.st_size}
+                    except OSError:
+                        meta = None
+                    self._append_tree_row(
+                        os.path.basename(p),
+                        os.path.dirname(p),
+                        p,
+                        hit_cnt,
+                        det_enc,
+                        nl_lbl,
+                        meta,
+                    )
+                    added += 1
+            if added > 0:
+                self.status_msg_var.set(f"D&D で {added} 件のファイルを一覧に追加しました")
+
     def _build_text_history_items(self, widget: tk.Text, category: str) -> list[dict]:
         items = self._get_history(category)
         if not items:
@@ -6124,7 +6599,7 @@ class MultiTextReplacerApp:
                     d_lbl = f"日付:{'+'.join(parts) or '対象なし'}"
                 lb.insert(
                     tk.END,
-                    f"{p_item['name']}   [{b_one[:14]} → {a_one[:14]}]   ({d_lbl})",
+                    f"{p_item['name']}   [{b_one[:14]} -> {a_one[:14]}]   ({d_lbl})",
                 )
 
         def on_select_lb(_e):
@@ -6726,7 +7201,7 @@ class MultiTextReplacerApp:
 
             now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             manifest = {
-                "version": "1.0.0.2",
+                "version": "1.0.0.3",
                 "folder_name": run_folder_name,
                 "created_at": now_str,
                 "memo": memo.strip(),
@@ -7335,6 +7810,7 @@ class MultiTextReplacerApp:
         )
         dlg_syntax_ext_var = tk.StringVar(value=self.syntax_ext_file_path)
         dlg_special_glyph_var = tk.BooleanVar(value=self.special_glyph_enabled)
+        dlg_entity_convert_var = tk.BooleanVar(value=self.entity_convert_enabled)
         dlg_font_size_var = tk.StringVar(value=str(self.editor_font_size))
 
         dlg_backup_var = tk.BooleanVar(value=self.backup_enabled)
@@ -7688,6 +8164,14 @@ class MultiTextReplacerApp:
             frame,
             text="絵文字・特殊文字のグラフィカル強調を表示する",
             variable=dlg_special_glyph_var,
+            bg_outer=self.BG_CARD,
+            font=font_norm,
+        ).pack(fill=tk.X, pady=(0, 2))
+
+        ModernCheckbutton(
+            frame,
+            text="機種依存文字の文字実体参照変換を確認する（要注意）",
+            variable=dlg_entity_convert_var,
             bg_outer=self.BG_CARD,
             font=font_norm,
         ).pack(fill=tk.X, pady=(0, 4))
@@ -8212,6 +8696,7 @@ class MultiTextReplacerApp:
             self.sync_text_scroll = dlg_sync_scroll_var.get()
             self.zero_row_mode = dlg_zero_mode_var.get()
             self.special_glyph_enabled = dlg_special_glyph_var.get()
+            self.entity_convert_enabled = dlg_entity_convert_var.get()
 
             self.syntax_ext_file_path = ext_path_val
             self.active_syntax_specs = merged_specs
@@ -8300,9 +8785,12 @@ class MultiTextReplacerApp:
             "3.「ツール」→「対象ファイルを検索」で一致ファイルを抽出し、\n"
             "「ツール」→「一括置換を実行」で一括置換します。\n"
             "（プレビュー自動表示がONの場合は先に差分画面が開きます）\n\n"
-            "【デモンストレーションモード】\n"
-            "・初回起動時に案内が表示され、いつでも『ヘルプ』→『使い方のデモンストレーションを体験...』から\n"
-            "  安全なテストフォルダで検索〜置換の流れをステップごとに体験できます。\n\n"
+            "【レクチャーモード】\n"
+            "・初回起動時に案内が表示され、いつでも『ヘルプ』→『レクチャーモード』から\n"
+            "  安全な練習用フォルダで検索〜置換の流れをステップごとに体験できます。\n\n"
+            "【ドラッグ＆ドロップ（D&D）】\n"
+            "・対象フォルダ欄や一覧にフォルダ／ファイルをドロップすると、フォルダ指定や一覧追加ができます。\n"
+            "・検索／置換テキスト欄にファイルをドロップすると、中身を読み込めます。\n\n"
             "【バックアップ・復元】\n"
             "・既定でバックアップが有効になっており、相対パスを維持して「バックアップフォルダ」に保存されます。\n"
             "・「ツール」→「バックアップから復元...」から世代やファイル単位で復元できます。\n\n"
@@ -8327,7 +8815,7 @@ class MultiTextReplacerApp:
         current_year = datetime.datetime.now().year
         about_text = (
             "MultiTextReplacer - 複数行テキスト一括置換ツール\n"
-            "バージョン: 1.0.0.2\n"
+            "バージョン: 1.0.0.3\n"
             "（Unicode / 特殊文字対応・複数行一括置換ユーティリティ）\n\n"
             "【開発ステータス】\n"
             "  開発終了済み（現状渡し / Archived）\n"
@@ -8423,6 +8911,9 @@ class MultiTextReplacerApp:
             return
         content, _ = self._read_file_with_encoding(filepath, "自動判別")
         if content is not None:
+            content = self._maybe_convert_dependent_entities(
+                content, f"ファイル「{os.path.basename(filepath)}」"
+            )
             self._replace_text_widget_content(widget, content)
         else:
             ModernDialog.show_error(
@@ -8624,6 +9115,7 @@ class MultiTextReplacerApp:
         norm_search = search_str.replace("\r\n", "\n").replace("\r", "\n")
         found_files = 0
         total_hits = 0
+        worker_error: str | None = None
 
         try:
             for root_path, dirs, files in os.walk(target_dir, followlinks=False):
@@ -8682,10 +9174,12 @@ class MultiTextReplacerApp:
                             nl_label,
                             snap_meta,
                         )
-        except Exception:
-            pass
+        except Exception as exc:
+            worker_error = f"{type(exc).__name__}: {exc}"
 
-        self._safe_ui_after(0, self._finish_search, found_files, total_hits, stop_ev.is_set())
+        self._safe_ui_after(
+            0, self._finish_search, found_files, total_hits, stop_ev.is_set(), worker_error
+        )
 
     def _append_tree_row(
         self,
@@ -8715,10 +9209,25 @@ class MultiTextReplacerApp:
         }
         self._update_count_status()
 
-    def _finish_search(self, found_files: int, total_hits: int, stopped: bool):
+    def _finish_search(
+        self,
+        found_files: int,
+        total_hits: int,
+        stopped: bool,
+        worker_error: str | None = None,
+    ):
         self._set_running_state(False)
         self._update_count_status()
         self._safe_ui_after(0, self._update_column_dividers)
+
+        if worker_error:
+            self.status_msg_var.set(f"検索中にエラーが発生しました: {worker_error}")
+            ModernDialog.show_error(
+                self.root,
+                "検索エラー",
+                f"検索処理中に予期しないエラーが発生しました。\n\n{worker_error}",
+            )
+            return
 
         if stopped:
             self.status_msg_var.set(f"検索を中断しました（抽出: {found_files}ファイル）")
@@ -8907,6 +9416,7 @@ class MultiTextReplacerApp:
         did_backup = False
         active_backup_root: str | None = None
         backed_up_records: list[dict] = []
+        worker_error: str | None = None
 
         enc_option = worker_cfg["enc_option"]
         newline_choice = worker_cfg["newline_choice"]
@@ -8994,8 +9504,8 @@ class MultiTextReplacerApp:
                 except OSError:
                     error_files += 1
                     self._safe_ui_after(0, self._mark_row_error, item_id)
-        except Exception:
-            pass
+        except Exception as exc:
+            worker_error = f"{type(exc).__name__}: {exc}"
 
         if did_backup and active_backup_root:
             self._write_backup_metadata(
@@ -9027,6 +9537,7 @@ class MultiTextReplacerApp:
             total_replaced_count,
             error_files,
             stop_ev.is_set(),
+            worker_error,
         )
 
     def _mark_row_replaced(self, item_id: str, count: int, used_enc: str, nl_label: str):
@@ -9074,8 +9585,18 @@ class MultiTextReplacerApp:
         total_replaced_count: int,
         error_files: int,
         stopped: bool,
+        worker_error: str | None = None,
     ):
         self._set_running_state(False)
+        if worker_error:
+            self.status_msg_var.set(f"置換中にエラーが発生しました: {worker_error}")
+            ModernDialog.show_error(
+                self.root,
+                "置換エラー",
+                f"一括置換処理中に予期しないエラーが発生しました。\n\n{worker_error}",
+            )
+            return
+
         error_note = f"\n・エラー発生ファイル数: {error_files} 件" if error_files > 0 else ""
 
         if stopped:
