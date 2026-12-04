@@ -1,12 +1,11 @@
 # Application: MultiTextReplacer - 複数行テキスト一括置換
-# Version: 1.0.0.3
+# Version: 1.1.0.0  # 2桁目(マイナー)を+1：D&D追加・検索読込・進捗表示などの機能追加と一連の改善を反映するため (2026-12-04)
 # Copyright (c) 2016-2026 しくいちの散歩道
 # License: GNU General Public License v3 (GNUv3)
 # Repository: https://github.com/shikuichi/MultiTextReplacer
-# Status: Archived / End of Development (Maintenance completed)
-# Note: No further updates, bug fixes, or support will be provided by the author.
+# Status: Active Development (Continued)
 
-DEVELOPMENT_STATUS = "archived"  # 開発終了済み（現状渡し・各自改変可）
+DEVELOPMENT_STATUS = "active"  # 継続開発中（現状渡し・各自改変可）
 
 import queue
 import copy
@@ -51,101 +50,6 @@ _WNDPROC = ctypes.WINFUNCTYPE(
     wintypes.WPARAM,
     wintypes.LPARAM,
 )
-
-
-def _install_dropfiles_hook(
-    widget: tk.Misc,
-    kind: str,
-    on_drop_callback,
-    keepalive_refs: list,
-) -> bool:
-    """指定ウィジェットに WM_DROPFILES を登録し、実処理はメインスレッド側へ安全に委譲する"""
-    if sys.platform != "win32":
-        return False
-    try:
-        widget.update_idletasks()
-        hwnd = wintypes.HWND(widget.winfo_id())
-        if not hwnd:
-            return False
-
-        shell32 = ctypes.windll.shell32
-        user32 = ctypes.windll.user32
-
-        shell32.DragQueryFileW.argtypes = [
-            wintypes.HANDLE,
-            ctypes.c_uint,
-            wintypes.LPWSTR,
-            ctypes.c_uint,
-        ]
-        shell32.DragQueryFileW.restype = ctypes.c_uint
-        shell32.DragFinish.argtypes = [wintypes.HANDLE]
-        shell32.DragFinish.restype = None
-        shell32.DragAcceptFiles.argtypes = [wintypes.HWND, wintypes.BOOL]
-        shell32.DragAcceptFiles.restype = None
-
-        set_wndproc = getattr(user32, "SetWindowLongPtrW", None) or user32.SetWindowLongW
-        call_wndproc = getattr(user32, "CallWindowProcW", None) or user32.CallWindowProcW
-        set_wndproc.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
-        set_wndproc.restype = ctypes.c_ssize_t
-        call_wndproc.argtypes = [
-            ctypes.c_ssize_t,
-            wintypes.HWND,
-            ctypes.c_uint,
-            wintypes.WPARAM,
-            wintypes.LPARAM,
-        ]
-        call_wndproc.restype = ctypes.c_ssize_t
-
-        shell32.DragAcceptFiles(hwnd, True)
-
-        pending_drops: queue.Queue[int] = queue.Queue()
-        prev_wndproc = {"ptr": 0}
-        top_win = widget.winfo_toplevel()
-
-        def _drain_pending_drops():
-            while not pending_drops.empty():
-                try:
-                    raw_hdrop = pending_drops.get_nowait()
-                except queue.Empty:
-                    break
-
-                hdrop = wintypes.HANDLE(raw_hdrop)
-                dropped: list[str] = []
-                try:
-                    count = shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
-                    for idx in range(count):
-                        buf_len = shell32.DragQueryFileW(hdrop, idx, None, 0)
-                        if buf_len > 0:
-                            buf = ctypes.create_unicode_buffer(buf_len + 1)
-                            copied = shell32.DragQueryFileW(hdrop, idx, buf, buf_len + 1)
-                            if copied > 0 and buf.value.strip():
-                                dropped.append(os.path.normpath(buf.value.strip()))
-                finally:
-                    shell32.DragFinish(hdrop)
-
-                if dropped and callable(on_drop_callback):
-                    on_drop_callback(dropped, kind)
-
-        def _wnd_proc(h_wnd, msg, w_param, l_param):
-            if msg == _WM_DROPFILES:
-                try:
-                    pending_drops.put_nowait(int(w_param))
-                    top_win.after(1, _drain_pending_drops)
-                except Exception:
-                    pass
-                return 0
-
-            return call_wndproc(prev_wndproc["ptr"], h_wnd, msg, w_param, l_param)
-
-        c_proc = _WNDPROC(_wnd_proc)
-        old_proc = set_wndproc(hwnd, _GWL_WNDPROC, ctypes.cast(c_proc, ctypes.c_void_p).value or 0)
-        if not old_proc:
-            return False
-        prev_wndproc["ptr"] = old_proc
-        keepalive_refs.append((c_proc, pending_drops))
-        return True
-    except Exception:
-        return False
 
 # Pattern for emoji, supplementary plane, and environment-sensitive characters
 _EMOJI_PATTERN = re.compile(
@@ -222,7 +126,7 @@ CUSTOM_SYNTAX_SPECS: dict[str, dict] = {
         "label": "Python",
         "rules": [
             {"name": "py_comment", "pattern": r"#[^\n]*", "fg": "#64748b"},
-            {"name": "py_string", "pattern": r'"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|"[^"\n]*"|\'[^ \'\n]*\'', "fg": "#059669"},
+            {"name": "py_string", "pattern": r'"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|"[^"\n]*"|\'[^\'\\n]*\'', "fg": "#059669"},
             {"name": "py_keyword", "pattern": r"\b(def|class|return|if|elif|else|for|while|try|except|finally|with|as|import|from|pass|break|continue|lambda|yield|async|await|True|False|None|and|or|not|in|is)\b", "fg": "#2563eb", "bold": True},
             {"name": "py_decorator", "pattern": r"@[A-Za-z_][A-Za-z0-9_.]*", "fg": "#7c3aed"},
             {"name": "py_number", "pattern": r"\b\d+(?:_\d+)*(?:\.\d+)?\b", "fg": "#d97706"},
@@ -752,8 +656,11 @@ class AntiAliasedCornerCache:
         img_sw = tk.PhotoImage(width=r, height=r, **img_kw)
         img_se = tk.PhotoImage(width=r, height=r, **img_kw)
 
-        sub_offsets = [0.125, 0.375, 0.625, 0.875]
-        inner_r = max(0.0, float(r) - border_width)
+        # 8x8 スーパーサンプリングで外周と内周のアンチエイリアス階調を滑らかにする
+        sub_offsets = [(i + 0.5) / 8.0 for i in range(8)]
+        effective_bw = min(float(r) - 0.5, max(0.0, float(border_width)))
+        outer_r = float(r)
+        inner_r = max(0.0, outer_r - effective_bw)
 
         for y in range(r):
             row_nw = []
@@ -765,13 +672,13 @@ class AntiAliasedCornerCache:
                 acc_g = 0.0
                 acc_b = 0.0
                 for sy in sub_offsets:
-                    dy = float(r) - (float(y) + sy)
+                    dy = outer_r - (float(y) + sy)
                     for sx in sub_offsets:
-                        dx = float(r) - (float(x) + sx)
+                        dx = outer_r - (float(x) + sx)
                         dist = math.hypot(dx, dy)
                         if dist <= inner_r:
                             sr, sg, sb = c_in
-                        elif dist <= float(r):
+                        elif dist <= outer_r and border_width > 0:
                             sr, sg, sb = c_bd
                         else:
                             sr, sg, sb = c_out
@@ -779,7 +686,7 @@ class AntiAliasedCornerCache:
                         acc_g += sg
                         acc_b += sb
 
-                hex_px = cls._rgb_to_hex((acc_r / 16.0, acc_g / 16.0, acc_b / 16.0))
+                hex_px = cls._rgb_to_hex((acc_r / 64.0, acc_g / 64.0, acc_b / 64.0))
                 row_nw.append(hex_px)
                 row_ne.insert(0, hex_px)
                 row_sw.append(hex_px)
@@ -831,7 +738,6 @@ class AntiAliasedCornerCache:
         cls._cache[key] = result
         return result
 
-
 def draw_smooth_rounded_box(
     canvas: tk.Canvas,
     width: int,
@@ -843,7 +749,7 @@ def draw_smooth_rounded_box(
     border_width: int = 1,
     tag: str = "rbox",
 ):
-    """四隅の角丸画像と直線を組み合わせて角丸ボックスを描画"""
+    """四隅の角丸画像と直線を組み合わせて角丸ボックスを描画（四隅の欠けを防止）"""
     canvas.delete(tag)
     if width <= 2 or height <= 2:
         return
@@ -855,15 +761,8 @@ def draw_smooth_rounded_box(
         bg_outer, bg_inner, bd, r, border_width=float(bw), master=canvas
     )
 
-    canvas.create_rectangle(
-        r, bw, width - r, height - bw, fill=bg_inner, outline="", width=0, tags=tag
-    )
-    canvas.create_rectangle(
-        bw, r, r, height - r, fill=bg_inner, outline="", width=0, tags=tag
-    )
-    canvas.create_rectangle(
-        width - r, r, width - bw, height - r, fill=bg_inner, outline="", width=0, tags=tag
-    )
+    # まず外側背景で塗りつぶし、中央・上下左右の枠と内部を順に描画したあと四隅画像を最前面に配置
+    canvas.create_rectangle(0, 0, width, height, fill=bg_outer, outline="", width=0, tags=tag)
 
     if bw > 0 and border_color:
         canvas.create_rectangle(r, 0, width - r, bw, fill=bd, outline="", width=0, tags=tag)
@@ -875,20 +774,32 @@ def draw_smooth_rounded_box(
             width - bw, r, width, height - r, fill=bd, outline="", width=0, tags=tag
         )
 
+    canvas.create_rectangle(
+        r, bw, width - r, height - bw, fill=bg_inner, outline="", width=0, tags=tag
+    )
+    canvas.create_rectangle(
+        bw, r, r, height - r, fill=bg_inner, outline="", width=0, tags=tag
+    )
+    canvas.create_rectangle(
+        width - r, r, width - bw, height - r, fill=bg_inner, outline="", width=0, tags=tag
+    )
+
     try:
-        canvas.create_image(0, 0, image=corners["nw"], anchor="nw", tags=tag)
-        canvas.create_image(width - r, 0, image=corners["ne"], anchor="nw", tags=tag)
-        canvas.create_image(0, height - r, image=corners["sw"], anchor="nw", tags=tag)
-        canvas.create_image(width - r, height - r, image=corners["se"], anchor="nw", tags=tag)
+        id_nw = canvas.create_image(0, 0, image=corners["nw"], anchor="nw", tags=tag)
+        id_ne = canvas.create_image(width - r, 0, image=corners["ne"], anchor="nw", tags=tag)
+        id_sw = canvas.create_image(0, height - r, image=corners["sw"], anchor="nw", tags=tag)
+        id_se = canvas.create_image(width - r, height - r, image=corners["se"], anchor="nw", tags=tag)
     except tk.TclError:
         corners = AntiAliasedCornerCache.rebuild_corners(
             bg_outer, bg_inner, bd, r, border_width=float(bw), master=canvas
         )
-        canvas.create_image(0, 0, image=corners["nw"], anchor="nw", tags=tag)
-        canvas.create_image(width - r, 0, image=corners["ne"], anchor="nw", tags=tag)
-        canvas.create_image(0, height - r, image=corners["sw"], anchor="nw", tags=tag)
-        canvas.create_image(width - r, height - r, image=corners["se"], anchor="nw", tags=tag)
+        id_nw = canvas.create_image(0, 0, image=corners["nw"], anchor="nw", tags=tag)
+        id_ne = canvas.create_image(width - r, 0, image=corners["ne"], anchor="nw", tags=tag)
+        id_sw = canvas.create_image(0, height - r, image=corners["sw"], anchor="nw", tags=tag)
+        id_se = canvas.create_image(width - r, height - r, image=corners["se"], anchor="nw", tags=tag)
 
+    for corner_id in (id_nw, id_ne, id_sw, id_se):
+        canvas.tag_raise(corner_id)
 
 class ModernScrollbar(tk.Canvas):
     """矢印ボタンのないピル型スクロールバー"""
@@ -903,6 +814,7 @@ class ModernScrollbar(tk.Canvas):
         thumb_hover: str = "#94a3b8",
         thumb_active: str = "#64748b",
         thickness: int = 10,
+        always_show: bool = False,
     ):
         self.orient = orient
         self.command = command
@@ -911,6 +823,7 @@ class ModernScrollbar(tk.Canvas):
         self.thumb_hover = thumb_hover
         self.thumb_active = thumb_active
         self.thickness = thickness
+        self.always_show = bool(always_show)
 
         init_cfg = (
             {"width": thickness} if orient == tk.VERTICAL else {"height": thickness}
@@ -937,14 +850,26 @@ class ModernScrollbar(tk.Canvas):
         self.bind("<B1-Motion>", self._on_drag)
         self.bind("<ButtonRelease-1>", self._on_release)
 
+    def _show_in_grid(self):
+        if self.orient == tk.VERTICAL:
+            self.grid(row=0, column=1, sticky="ns")
+        else:
+            self.grid(row=1, column=0, sticky="ew")
+        try:
+            self.update_idletasks()
+        except tk.TclError:
+            pass
+
     def set(self, first, last):
         self.first = max(0.0, min(1.0, float(first)))
         self.last = max(0.0, min(1.0, float(last)))
-        if self.winfo_manager() == "grid":
-            if self.last - self.first >= 0.999:
-                self.grid_remove()
+        mgr = self.winfo_manager()
+        if mgr in ("grid", ""):
+            if not self.always_show and (self.last - self.first >= 0.999):
+                if mgr == "grid":
+                    self.grid_remove()
             else:
-                self.grid()
+                self._show_in_grid()
         self._redraw()
 
     def _on_enter(self, _):
@@ -1065,7 +990,6 @@ class ModernScrollbar(tk.Canvas):
             self.create_image(x1, y2 - r, image=corners["sw"], anchor="nw")
             self.create_image(x2 - r, y2 - r, image=corners["se"], anchor="nw")
 
-
 class RoundedCard(tk.Canvas):
     """角丸カードコンテナ"""
 
@@ -1075,8 +999,8 @@ class RoundedCard(tk.Canvas):
         bg_outer: str,
         bg_card: str = "#ffffff",
         border_color: str = "#e2e8f0",
-        radius: int = 12,
-        padding: int = 2,
+        radius: int = 10,
+        padding: int = 1,
         **kwargs,
     ):
         super().__init__(
@@ -1114,12 +1038,16 @@ class RoundedCard(tk.Canvas):
             border_width=1,
             tag="card_bg",
         )
-        self.tag_lower("card_bg")
-        inset = self.padding + 1
-        fit_w = max(1, w - inset * 2)
-        fit_h = max(1, h - inset * 2)
-        self.coords(self._win_id, inset, inset)
+        r = max(2, min(int(self.radius), w // 2, h // 2))
+        inset_x = max(self.padding + 1, min(r, w // 4))
+        inset_y = max(self.padding + 1, min(r // 2 + 1, h // 4))
+        fit_w = max(1, w - inset_x * 2)
+        fit_h = max(1, h - inset_y * 2)
+        self.coords(self._win_id, inset_x, inset_y)
         self.itemconfigure(self._win_id, width=fit_w, height=fit_h)
+        # 四角い内枠が角丸外枠に食い込まないよう背面に配置
+        self.tag_lower(self._win_id)
+        self.tag_lower("card_bg", self._win_id)
 
 
 class RoundedField(tk.Canvas):
@@ -1134,8 +1062,8 @@ class RoundedField(tk.Canvas):
         focus_color: str = "#2563eb",
         radius: int = 8,
         height: int | None = 32,
-        pad_x: int = 8,
-        pad_y: int = 4,
+        pad_x: int = 6,
+        pad_y: int = 3,
     ):
         init_kwargs = {"height": height} if height is not None else {}
         super().__init__(
@@ -1161,7 +1089,8 @@ class RoundedField(tk.Canvas):
     def set_focus(self, focused: bool):
         if self.is_focused != focused:
             self.is_focused = focused
-            self._redraw()
+        self.update_idletasks()
+        self._redraw()
 
     def set_field_bg(self, bg_field: str):
         self.bg_field = bg_field
@@ -1186,12 +1115,16 @@ class RoundedField(tk.Canvas):
             border_width=bw,
             tag="field_bg",
         )
-        self.tag_lower("field_bg")
-        fit_w = max(1, w - self.pad_x * 2)
-        fit_h = max(1, h - self.pad_y * 2)
-        self.coords(self._win_id, self.pad_x, self.pad_y)
+        r = max(2, min(int(self.radius), w // 2, h // 2))
+        inset_x = max(self.pad_x, bw + 1, min(r, w // 4))
+        inset_y = max(self.pad_y, bw + 1, min(r // 2 + 1, h // 4))
+        fit_w = max(1, w - inset_x * 2)
+        fit_h = max(1, h - inset_y * 2)
+        self.coords(self._win_id, inset_x, inset_y)
         self.itemconfigure(self._win_id, width=fit_w, height=fit_h)
-
+        # 四角い内枠が角丸枠線に食い込まないよう背面に配置
+        self.tag_lower(self._win_id)
+        self.tag_lower("field_bg", self._win_id)
 
 class RoundedButton(tk.Canvas):
     """角丸ボタン"""
@@ -1773,10 +1706,10 @@ class ModernPopupMenu(tk.Toplevel):
         self.bind("<Escape>", lambda _e: ModernPopupMenu.close_all_active())
 
     def _install_global_click_handler(self):
-        if ModernPopupMenu._global_bind_installed:
-            return
-        ModernPopupMenu._global_bind_installed = True
         root_win = self.winfo_toplevel().master or self.winfo_toplevel()
+        if getattr(root_win, "_mtr_popup_click_bound", False):
+            return
+        root_win._mtr_popup_click_bound = True
 
         def on_any_click(event):
             active = ModernPopupMenu._active_root_menu
@@ -2220,6 +2153,7 @@ class ModernDialog(tk.Toplevel):
         apply_titlebar_color(self, "#ffffff")
 
         self.result = False
+        self.closed_by_x = False
 
         badge_map = {
             "info": ("i", "#eff6ff", "#2563eb"),
@@ -2267,6 +2201,10 @@ class ModernDialog(tk.Toplevel):
         btn_row = tk.Frame(outer, bg="#ffffff")
         btn_row.pack(fill=tk.X, pady=(18, 0))
 
+        # 長めのラベル（「ドロップされた項目のみにする」など）でもはみ出さないようボタン幅を確保
+        cancel_btn_w = max(88, min(176, len(cancel_text or "") * 10 + 28))
+        confirm_btn_w = max(88, min(176, len(confirm_text or "") * 10 + 28))
+
         if cancel_text:
             RoundedButton(
                 btn_row,
@@ -2274,7 +2212,7 @@ class ModernDialog(tk.Toplevel):
                 command=self._on_cancel,
                 bg_outer="#ffffff",
                 variant="secondary",
-                width=88,
+                width=cancel_btn_w,
                 height=30,
                 radius=8,
             ).pack(side=tk.RIGHT, padx=(8, 0))
@@ -2285,7 +2223,7 @@ class ModernDialog(tk.Toplevel):
             command=self._on_confirm,
             bg_outer="#ffffff",
             variant=confirm_variant,
-            width=88,
+            width=confirm_btn_w,
             height=30,
             radius=8,
             font=("Meiryo UI", 9, "bold"),
@@ -2293,7 +2231,7 @@ class ModernDialog(tk.Toplevel):
 
         self.bind("<Return>", lambda _e: self._on_confirm())
         self.bind("<Escape>", lambda _e: self._on_cancel() if cancel_text else self._on_confirm())
-        self.protocol("WM_DELETE_WINDOW", self._on_cancel if cancel_text else self._on_confirm)
+        self.protocol("WM_DELETE_WINDOW", self._on_close_x)
 
         self.update_idletasks()
         p_win = parent.winfo_toplevel()
@@ -2304,10 +2242,17 @@ class ModernDialog(tk.Toplevel):
         self.focus_set()
 
     def _on_confirm(self):
+        self.closed_by_x = False
         self.result = True
         self.destroy()
 
     def _on_cancel(self):
+        self.closed_by_x = False
+        self.result = False
+        self.destroy()
+
+    def _on_close_x(self):
+        self.closed_by_x = True
         self.result = False
         self.destroy()
 
@@ -4264,6 +4209,7 @@ class MultiTextReplacerApp:
             rowheight=30,
             font=("Meiryo UI", 9),
             borderwidth=0,
+            relief="flat",
         )
         style.map(
             "Modern.Treeview",
@@ -5362,16 +5308,18 @@ class MultiTextReplacerApp:
             bg_outer=self.BG_APP,
             bg_card=self.BG_CARD,
             border_color=self.BORDER_SOFT,
-            radius=12,
+            radius=10,
+            padding=1,
         )
         self.right_paned.add(bottom_card)
         bottom_body = bottom_card.inner
 
+        self.tree_title_var = tk.StringVar(value="抽出ファイル一覧")
         bottom_bar = tk.Frame(bottom_body, bg=self.BG_CARD, height=34)
-        bottom_bar.pack(fill=tk.X, padx=12, pady=(8, 4))
+        bottom_bar.pack(fill=tk.X, padx=8, pady=(6, 4))
         tk.Label(
             bottom_bar,
-            text="抽出ファイル一覧",
+            textvariable=self.tree_title_var,
             bg=self.BG_CARD,
             fg=self.TEXT_MAIN,
             font=("Meiryo UI", 10, "bold"),
@@ -5389,20 +5337,8 @@ class MultiTextReplacerApp:
             font=("Meiryo UI", 8),
         ).pack(side=tk.RIGHT)
 
-        self.tree_outer_field = RoundedField(
-            bottom_body,
-            bg_outer=self.BG_CARD,
-            bg_field=self.BG_CARD,
-            border_color=self.BORDER_INPUT,
-            focus_color=self.ACCENT_BLUE,
-            radius=9,
-            height=None,
-            pad_x=2,
-            pad_y=2,
-        )
-        self.tree_outer_field.pack(fill=tk.BOTH, expand=True, padx=12, pady=(2, 10))
-        self.tree_frame = tk.Frame(self.tree_outer_field.inner, bg=self.BG_CARD)
-        self.tree_frame.pack(fill=tk.BOTH, expand=True)
+        self.tree_frame = tk.Frame(bottom_body, bg=self.BG_CARD)
+        self.tree_frame.pack(fill=tk.BOTH, expand=True, padx=6, pady=(6, 6))
 
         col_ids = [col[0] for col in self.ALL_COLUMNS]
         self.tree = ttk.Treeview(
@@ -5431,6 +5367,7 @@ class MultiTextReplacerApp:
             command=self.tree.yview,
             bg_track=self.BG_CARD,
             thickness=9,
+            always_show=False,
         )
         hsb = ModernScrollbar(
             self.tree_frame,
@@ -5438,14 +5375,31 @@ class MultiTextReplacerApp:
             command=self._on_tree_xscroll,
             bg_track=self.BG_CARD,
             thickness=9,
+            always_show=False,
         )
-        self.tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        self.tree_vsb = ModernScrollbar(
+            self.tree_frame,
+            orient=tk.VERTICAL,
+            command=self.tree.yview,
+            bg_track=self.BG_CARD,
+            thickness=9,
+            always_show=False,
+        )
+        self.tree_hsb = ModernScrollbar(
+            self.tree_frame,
+            orient=tk.HORIZONTAL,
+            command=self._on_tree_xscroll,
+            bg_track=self.BG_CARD,
+            thickness=9,
+            always_show=False,
+        )
+        self.tree.configure(yscrollcommand=self.tree_vsb.set, xscrollcommand=self.tree_hsb.set)
 
         self.tree.grid(row=0, column=0, sticky="nsew")
-        vsb.grid(row=0, column=1, sticky="ns")
-        hsb.grid(row=1, column=0, sticky="ew")
-        vsb.grid_remove()
-        hsb.grid_remove()
+        self.tree_vsb.grid(row=0, column=1, sticky="ns")
+        self.tree_hsb.grid(row=1, column=0, sticky="ew")
+        self.tree_vsb.grid_remove()
+        self.tree_hsb.grid_remove()
         self.tree_frame.grid_rowconfigure(0, weight=1)
         self.tree_frame.grid_columnconfigure(0, weight=1)
 
@@ -5456,8 +5410,6 @@ class MultiTextReplacerApp:
         self.tree.bind("<Configure>", self._on_tree_geometry_changed)
         self.tree.bind("<B1-Motion>", lambda e: self._safe_ui_after(0, self._update_column_dividers))
         self.tree.bind("<ButtonRelease-1>", self._on_tree_button_release)
-        self.tree.bind("<FocusIn>", lambda _e: self.tree_outer_field.set_focus(True), add="+")
-        self.tree.bind("<FocusOut>", lambda _e: self.tree_outer_field.set_focus(False), add="+")
 
     def _on_editor_focus_in(self, mode: str, field: RoundedField):
         field.set_focus(True)
@@ -5556,22 +5508,22 @@ class MultiTextReplacerApp:
             orient=tk.VERTICAL,
             command=txt.yview,
             bg_track=bg_color,
-            thickness=9,
+            thickness=10,
+            always_show=True,
         )
         hsb = ModernScrollbar(
             container,
             orient=tk.HORIZONTAL,
             command=txt.xview,
             bg_track=bg_color,
-            thickness=9,
+            thickness=10,
+            always_show=True,
         )
         txt.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
 
         txt.grid(row=0, column=0, sticky="nsew")
         vsb.grid(row=0, column=1, sticky="ns")
         hsb.grid(row=1, column=0, sticky="ew")
-        vsb.grid_remove()
-        hsb.grid_remove()
         container.grid_rowconfigure(0, weight=1)
         container.grid_columnconfigure(0, weight=1)
         return txt, vsb, hsb
@@ -5912,8 +5864,10 @@ class MultiTextReplacerApp:
                         content, f"ドロップされたファイル「{fname}」"
                     )
                     self._replace_text_widget_content(target_txt, content)
+                    line_cnt = content.count("\n") + 1
+                    char_cnt = len(content)
                     self.status_msg_var.set(
-                        f"D&D でテキストを読み込みました: {fname}"
+                        f"D&D でテキストを読み込みました: {fname}（{line_cnt}行 / {char_cnt}文字）"
                     )
                 else:
                     ModernDialog.show_error(
@@ -5943,6 +5897,7 @@ class MultiTextReplacerApp:
             return
 
         if file_candidates:
+            first_file = file_candidates[0]
             preview_names = "\n".join(
                 f"・{os.path.basename(p)}" for p in file_candidates[:8]
             )
@@ -5951,16 +5906,71 @@ class MultiTextReplacerApp:
                 if len(file_candidates) > 8
                 else ""
             )
-            if not ModernDialog.ask_yes_no(
-                self.root,
-                "抽出ファイル追加の確認",
-                f"以下の {len(file_candidates)} 件のファイルを「抽出ファイル一覧」に追加しますか？\n\n"
-                f"{preview_names}{more_note}",
-                confirm_text="追加する",
-                cancel_text="キャンセル",
-                variant="primary",
-            ):
-                return
+
+            # 1ファイルのみD&Dされた場合、ファイル内のテキストを「検索するテキスト」に読み込むか確認できる
+            if len(file_candidates) == 1:
+                load_as_query = ModernDialog.ask_yes_no(
+                    self.root,
+                    "ファイル内テキストの読込確認",
+                    f"ドロップされたファイル「{os.path.basename(first_file)}」の中身を\n"
+                    f"「検索するテキスト」に読み込みますか？\n\n"
+                    f"※「いいえ」を選ぶと、抽出ファイル一覧への追加操作に進みます。\n\n"
+                    f"対象ファイル:\n{first_file}",
+                    confirm_text="はい",
+                    cancel_text="いいえ",
+                    variant="primary",
+                )
+                if load_as_query:
+                    content, _ = self._read_file_with_encoding(first_file, "自動判別")
+                    if content is not None:
+                        content = self._maybe_convert_dependent_entities(
+                            content, f"ファイル「{os.path.basename(first_file)}」"
+                        )
+                        self._replace_text_widget_content(self.before_text, content)
+                        line_cnt = content.count("\n") + 1
+                        char_cnt = len(content)
+                        self.status_msg_var.set(
+                            f"D&D で検索欄に読み込みました: {os.path.basename(first_file)}（{line_cnt}行 / {char_cnt}文字）"
+                        )
+                    else:
+                        ModernDialog.show_error(
+                            self.root,
+                            "エラー",
+                            "ドロップされたファイルの文字コードを判別できませんでした。",
+                        )
+                    return
+
+            replace_existing = False
+            if self.tree.get_children() or self.item_data:
+                choice_dlg = ModernDialog(
+                    self.root,
+                    "一覧への反映方法の選択",
+                    f"すでに一覧にファイルがあります。\n"
+                    f"ドロップされた {len(file_candidates)} 件をどのように扱いますか？\n\n"
+                    f"{preview_names}{more_note}",
+                    kind="question",
+                    confirm_text="既存に追加",
+                    cancel_text="ドロップされた項目のみにする",
+                    confirm_variant="primary",
+                )
+                self.root.wait_window(choice_dlg)
+                if choice_dlg.closed_by_x:
+                    return
+                replace_existing = not bool(choice_dlg.result)
+            else:
+                if not ModernDialog.ask_yes_no(
+                    self.root,
+                    "抽出ファイル追加の確認",
+                    f"以下の {len(file_candidates)} 件のファイルを一覧に追加しますか？\n\n"
+                    f"{preview_names}{more_note}",
+                    confirm_text="追加する",
+                    cancel_text="キャンセル",
+                    variant="primary",
+                ):
+                    return
+
+            if replace_existing:
+                self.clear_file_list()
 
             added = 0
             enc_opt = self.encoding_var.get()
@@ -5988,10 +5998,13 @@ class MultiTextReplacerApp:
                         det_enc,
                         nl_lbl,
                         meta,
+                        added_via_dnd=True,
                     )
                     added += 1
             if added > 0:
-                self.status_msg_var.set(f"D&D で {added} 件のファイルを一覧に追加しました")
+                if hasattr(self, "tree_title_var"):
+                    self.tree_title_var.set("追加ファイル一覧")
+                self.status_msg_var.set(f"D&D で {added} 件のファイルを一覧に反映しました")
 
     def _build_text_history_items(self, widget: tk.Text, category: str) -> list[dict]:
         items = self._get_history(category)
@@ -7009,6 +7022,8 @@ class MultiTextReplacerApp:
 
             self._apply_syntax_highlight_to_text(txt)
             self._apply_graphical_glyphs_to_text(txt)
+            for tag_name in ("prev_header", "prev_hit_lbl", "prev_muted"):
+                txt.tag_raise(tag_name)
             txt.tag_raise("prev_del")
             txt.tag_raise("prev_add")
             if self.special_glyph_enabled:
@@ -7200,8 +7215,9 @@ class MultiTextReplacerApp:
             json_meta_path = os.path.join(dest_root, "backup_manifest.json")
 
             now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            # Version: 1.1.0.0  # 2桁目(マイナー)を+1：アプリ本体バージョンと合わせた機能更新反映のため (2026-12-04)
             manifest = {
-                "version": "1.0.0.3",
+                "version": "1.1.0.0",
                 "folder_name": run_folder_name,
                 "created_at": now_str,
                 "memo": memo.strip(),
@@ -7861,19 +7877,21 @@ class MultiTextReplacerApp:
                 dx2, dy2 = dx1 + dlg.winfo_width(), dy1 + dlg.winfo_height()
                 if dx1 <= x_root <= dx2 and dy1 <= y_root <= dy2:
                     scroll_canvas.yview_scroll(int(-1 * (e.delta / 120)), "units")
+                    return "break"
+            except tk.TclError:
+                pass
+            return None
+
+        wheel_funcid = dlg.bind_all("<MouseWheel>", _on_wheel, add="+")
+
+        def _cleanup_wheel(_e):
+            try:
+                if wheel_funcid:
+                    dlg.unbind_all("<MouseWheel>")
             except tk.TclError:
                 pass
 
-        scroll_canvas.bind_all("<MouseWheel>", _on_wheel, add="+")
-        dlg.bind(
-            "<Destroy>",
-            lambda _e: (
-                scroll_canvas.unbind_all("<MouseWheel>")
-                if scroll_canvas.winfo_exists()
-                else None
-            ),
-            add="+",
-        )
+        dlg.bind("<Destroy>", _cleanup_wheel, add="+")
 
         def update_preview(*_):
             exe_raw = exe_var.get().strip()
@@ -8795,7 +8813,7 @@ class MultiTextReplacerApp:
             "・既定でバックアップが有効になっており、相対パスを維持して「バックアップフォルダ」に保存されます。\n"
             "・「ツール」→「バックアップから復元...」から世代やファイル単位で復元できます。\n\n"
             "【初心者サポート】\n"
-            "・初心者モードON時は各項目横に「ヘルプバッチ」が表示され、\n"
+            "・初心者モードON時は各項目横に「ヘルプバッジ」が表示され、\n"
             "  クリックすると各項目の解説が開きます。\n\n"
             "【表示のカスタマイズ】\n"
             "・シンタックスハイライト：主要プログラム10言語のコード色分けを行えます。\n"
@@ -8813,14 +8831,14 @@ class MultiTextReplacerApp:
 
     def show_about_dialog(self):
         current_year = datetime.datetime.now().year
+        # Version: 1.1.0.0  # 2桁目(マイナー)を+1：機能追加・改善を反映した現行リリース表記へ更新するため (2026-12-04)
         about_text = (
             "MultiTextReplacer - 複数行テキスト一括置換ツール\n"
-            "バージョン: 1.0.0.3\n"
+            "バージョン: 1.1.0.0\n"
             "（Unicode / 特殊文字対応・複数行一括置換ユーティリティ）\n\n"
             "【開発ステータス】\n"
-            "  開発終了済み（現状渡し / Archived）\n"
-            "  今後のアップデート・機能追加・不具合修正の予定はありません。\n"
-            "  サポート・お問い合わせ対応も終了しております。\n\n"
+            "  継続開発中（Active Development）\n"
+            "  必要に応じて改善・機能追加や不具合修正を行っています。\n\n"
             "対応文字コード:\n"
             "  UTF-8 / UTF-8(BOM付) / Shift_JIS(CP932) / EUC-JP\n\n"
             "------------------------------------------------------------\n"
@@ -8830,8 +8848,7 @@ class MultiTextReplacerApp:
             "連絡先 : software@491mhz.net\n\n"
             "リポジトリ : https://github.com/shikuichi/MultiTextReplacer\n\n"
             "本ソフトウェアは GNU General Public License v3 (GNUv3) に基づき\n"
-            "頒布しています。各自での改変・バグ修正・再配布は自由に行えます。\n"
-            "※メール等によるサポート・お問い合わせ対応は一切行っておりません。\n\n"
+            "頒布しています。各自での改変・バグ修正・再配布は自由に行えます。\n\n"
             "------------------------------------------------------------\n"
             "【謝辞 / Special Thanks】\n"
             "本ソフトの操作体系およびワークフロー設計は、\n"
@@ -8924,15 +8941,56 @@ class MultiTextReplacerApp:
         self.tree.delete(*self.tree.get_children())
         self.item_data.clear()
         self.last_anchor_item = None
+        if hasattr(self, "tree_title_var"):
+            self.tree_title_var.set("抽出ファイル一覧")
         self._update_count_status()
+
+    def clear_file_list(self):
+        self.tree.delete(*self.tree.get_children())
+        self.item_data.clear()
+        self.last_anchor_item = None
+        if hasattr(self, "tree_title_var"):
+            self.tree_title_var.set("抽出ファイル一覧")
+        self._update_count_status()
+        self._safe_ui_after(10, self._refresh_tree_scrollbars)
 
     def _update_count_status(self):
         total = len(self.tree.get_children())
         self.status_count_var.set(f"抽出ファイル数: {total}")
 
+    def _refresh_tree_scrollbars(self):
+        if not hasattr(self, "tree") or not self._is_ui_alive():
+            return
+        try:
+            self.tree.update_idletasks()
+            if hasattr(self, "tree_vsb"):
+                y_first, y_last = self.tree.yview()
+                self.tree_vsb.set(y_first, y_last)
+            if hasattr(self, "tree_hsb"):
+                x_first, x_last = self.tree.xview()
+                self.tree_hsb.set(x_first, x_last)
+        except tk.TclError:
+            pass
+
+    @staticmethod
+    def _looks_like_binary_file(filepath: str, sample_bytes: int = 4096) -> bool:
+        try:
+            with open(filepath, "rb") as bf:
+                chunk = bf.read(sample_bytes)
+            if not chunk:
+                return False
+            if b"\x00" in chunk:
+                return True
+            return False
+        except OSError:
+            return True
+
     def _read_file_with_encoding(
         self, filepath: str, enc_option: str
     ) -> tuple[str | None, str | None]:
+        if enc_option == "自動判別" and self._looks_like_binary_file(filepath):
+            return None, None
+
         enc_map = {
             "UTF-8": ["utf-8"],
             "UTF-8 (BOM付)": ["utf-8-sig"],
@@ -9063,22 +9121,41 @@ class MultiTextReplacerApp:
         self._set_running_state(True)
         self.status_msg_var.set("対象ファイルを検索しています...")
         abs_backup_root = os.path.abspath(self._get_backup_root_dir())
+        search_snapshot = {
+            "target_dir": os.path.abspath(normalized_dir),
+            "include_sub": bool(self.sub_var.get()),
+            "filter_str": self.filter_var.get(),
+            "exclude_str": self.exclude_var.get(),
+            "enc_option": self.encoding_var.get(),
+            "search_str": search_str,
+            "backup_root_abs": abs_backup_root,
+        }
 
         thread = threading.Thread(
             target=self._worker_search,
             args=(
-                os.path.abspath(normalized_dir),
-                self.sub_var.get(),
-                self.filter_var.get(),
-                self.exclude_var.get(),
-                self.encoding_var.get(),
-                search_str,
-                abs_backup_root,
+                search_snapshot["target_dir"],
+                search_snapshot["include_sub"],
+                search_snapshot["filter_str"],
+                search_snapshot["exclude_str"],
+                search_snapshot["enc_option"],
+                search_snapshot["search_str"],
+                search_snapshot["backup_root_abs"],
                 self.stop_event,
             ),
             daemon=True,
         )
         thread.start()
+
+    @staticmethod
+    def _split_pattern_list(raw_patterns: str) -> list[str]:
+        normalized = (
+            (raw_patterns or "")
+            .replace("；", ";")
+            .replace("，", ",")
+            .replace(",", ";")
+        )
+        return [p.strip() for p in normalized.split(";") if p.strip()]
 
     def _is_excluded(self, name: str, full_path: str, exclude_patterns: list[str]) -> bool:
         for pat in exclude_patterns:
@@ -9106,16 +9183,25 @@ class MultiTextReplacerApp:
         backup_root_abs: str,
         stop_ev: threading.Event,
     ):
-        patterns = [p.strip() for p in filter_str.split(";") if p.strip()]
+        patterns = self._split_pattern_list(filter_str)
         if not patterns:
             patterns = ["*.*"]
 
-        excludes = [e.strip() for e in exclude_str.split(";") if e.strip()]
+        excludes = self._split_pattern_list(exclude_str)
 
         norm_search = search_str.replace("\r\n", "\n").replace("\r", "\n")
         found_files = 0
         total_hits = 0
+        pending_rows: list[tuple] = []
+        batch_size = 25
         worker_error: str | None = None
+
+        def _flush_pending_rows():
+            if not pending_rows:
+                return
+            chunk = list(pending_rows)
+            pending_rows.clear()
+            self._safe_ui_after(0, self._append_tree_rows_batch, chunk)
 
         try:
             for root_path, dirs, files in os.walk(target_dir, followlinks=False):
@@ -9163,23 +9249,31 @@ class MultiTextReplacerApp:
                             snap_meta = {"mtime_ns": st.st_mtime_ns, "size": st.st_size}
                         except OSError:
                             snap_meta = None
-                        self._safe_ui_after(
-                            0,
-                            self._append_tree_row,
-                            fname,
-                            root_path,
-                            full_path,
-                            hit_count,
-                            detected_enc,
-                            nl_label,
-                            snap_meta,
+                        pending_rows.append(
+                            (
+                                fname,
+                                root_path,
+                                full_path,
+                                hit_count,
+                                detected_enc,
+                                nl_label,
+                                snap_meta,
+                            )
                         )
+                        if len(pending_rows) >= batch_size:
+                            _flush_pending_rows()
         except Exception as exc:
             worker_error = f"{type(exc).__name__}: {exc}"
+        finally:
+            _flush_pending_rows()
 
         self._safe_ui_after(
             0, self._finish_search, found_files, total_hits, stop_ev.is_set(), worker_error
         )
+
+    def _append_tree_rows_batch(self, rows: list[tuple]):
+        for row_args in rows:
+            self._append_tree_row(*row_args)
 
     def _append_tree_row(
         self,
@@ -9190,6 +9284,7 @@ class MultiTextReplacerApp:
         enc: str,
         nl_label: str,
         file_meta: dict | None = None,
+        added_via_dnd: bool = False,
     ):
         row_idx = len(self.tree.get_children())
         tag = "evenrow" if row_idx % 2 == 0 else "oddrow"
@@ -9206,8 +9301,16 @@ class MultiTextReplacerApp:
             "full_path": full_path,
             "encoding": enc,
             "file_meta": file_meta,
+            "added_via_dnd": bool(added_via_dnd),
         }
         self._update_count_status()
+        self._safe_ui_after(10, self._refresh_tree_scrollbars)
+
+    def _has_dnd_added_files(self) -> bool:
+        return any(
+            info.get("added_via_dnd") and info.get("checked") and os.path.isfile(info.get("full_path", ""))
+            for info in self.item_data.values()
+        )
 
     def _finish_search(
         self,
@@ -9236,20 +9339,27 @@ class MultiTextReplacerApp:
                 "検索中断",
                 f"検索処理を中断しました。\n\n途中までに一致したファイル数: {found_files} 件（合計 {total_hits} 箇所）",
             )
-        else:
-            self.status_msg_var.set("")
-            if found_files == 0:
-                ModernDialog.show_info(
-                    self.root,
-                    "検索完了",
-                    "検索が完了しました。\n\n条件に一致するファイルは見つかりませんでした。",
-                )
-            else:
-                ModernDialog.show_success(
-                    self.root,
-                    "検索完了",
-                    f"検索が完了しました。\n\n・一致ファイル数: {found_files} 件\n・合計一致箇所数: {total_hits} 箇所",
-                )
+            return
+
+        if found_files == 0:
+            self.clear_file_list()
+            self.status_msg_var.set("条件に一致するファイルはありませんでした")
+            ModernDialog.show_info(
+                self.root,
+                "検索完了",
+                "条件に一致するファイルは見つかりませんでした。",
+            )
+            return
+
+        self.status_msg_var.set(
+            f"検索完了: {found_files} ファイル（合計 {total_hits} 箇所）"
+        )
+        self._safe_ui_after(20, self._refresh_tree_scrollbars)
+        ModernDialog.show_success(
+            self.root,
+            "検索完了",
+            f"検索が完了しました。\n\n・一致ファイル数: {found_files} 件\n・合計一致箇所数: {total_hits} 箇所",
+        )
 
     def _collect_externally_modified_targets(
         self, targets: list[tuple[str, dict]]
@@ -9279,6 +9389,16 @@ class MultiTextReplacerApp:
         if not targets:
             ModernDialog.show_warning(
                 self.root, "確認", "置換対象のファイルがチェックされていません。"
+            )
+            return
+
+        target_dir = self.dir_var.get().strip()
+        has_valid_dir = bool(target_dir and os.path.isdir(target_dir))
+        if not has_valid_dir and not self._has_dnd_added_files():
+            ModernDialog.show_warning(
+                self.root,
+                "確認",
+                "対象フォルダが指定されていないか、D&Dで追加された有効な対象ファイルがありません。",
             )
             return
 
@@ -9409,6 +9529,8 @@ class MultiTextReplacerApp:
     ):
         norm_search = search_str.replace("\r\n", "\n").replace("\r", "\n")
         norm_replace = replace_str.replace("\r\n", "\n").replace("\r", "\n")
+        total_targets = len(targets)
+        processed_files = 0
         replaced_files = 0
         skipped_zero_files = 0
         total_replaced_count = 0
@@ -9426,84 +9548,102 @@ class MultiTextReplacerApp:
         backup_enabled = worker_cfg["backup_enabled"]
         current_bk_root = worker_cfg["backup_root_init"]
 
+        def _publish_replace_progress():
+            self._safe_ui_after(
+                0,
+                self.status_msg_var.set,
+                f"一括置換を実行中...（{processed_files}/{total_targets} 件処理 / 更新 {replaced_files} 件）",
+            )
+
         try:
             for item_id, info in targets:
                 if stop_ev.is_set():
                     break
 
+                processed_files += 1
                 full_path = info["full_path"]
 
                 content, used_enc = self._read_file_with_encoding(full_path, enc_option)
                 if content is None or used_enc is None:
                     error_files += 1
                     self._safe_ui_after(0, self._mark_row_error, item_id)
-                    continue
+                else:
+                    original_nl = self._detect_original_newline(content)
+                    norm_content = content.replace("\r\n", "\n").replace("\r", "\n")
+                    count = norm_content.count(norm_search)
 
-                original_nl = self._detect_original_newline(content)
-                norm_content = content.replace("\r\n", "\n").replace("\r", "\n")
-                count = norm_content.count(norm_search)
-
-                if count <= 0:
-                    skipped_zero_files += 1
-                    self._safe_ui_after(0, self._mark_row_skipped, item_id)
-                    continue
-
-                replaced_norm = norm_content.replace(norm_search, norm_replace)
-                final_content = self._apply_target_newline(
-                    replaced_norm, original_nl, newline_choice
-                )
-
-                if final_content == content:
-                    skipped_zero_files += 1
-                    self._safe_ui_after(0, self._mark_row_skipped, item_id)
-                    continue
-
-                snapshot = (
-                    capture_file_dates(full_path)
-                    if (eff_mtime or eff_ctime or eff_atime)
-                    else None
-                )
-
-                new_nl_label = self._newline_label(self._detect_original_newline(final_content))
-                try:
-                    rel_path = self._compute_backup_relative_path(
-                        full_path, base_root=search_root_snapshot
-                    )
-                    if backup_enabled:
-                        saved_bk_root = self._create_backup_if_enabled(
-                            full_path,
-                            run_folder_name,
-                            base_root=search_root_snapshot,
-                            backup_root_override=current_bk_root,
+                    if count <= 0:
+                        skipped_zero_files += 1
+                        self._safe_ui_after(0, self._mark_row_skipped, item_id)
+                    else:
+                        replaced_norm = norm_content.replace(norm_search, norm_replace)
+                        final_content = self._apply_target_newline(
+                            replaced_norm, original_nl, newline_choice
                         )
-                        if saved_bk_root:
-                            current_bk_root = saved_bk_root
-                            active_backup_root = saved_bk_root
-                            did_backup = True
-                            backed_up_records.append(
-                                {"rel_path": rel_path, "full_path": full_path, "count": count}
+
+                        if final_content == content:
+                            skipped_zero_files += 1
+                            self._safe_ui_after(0, self._mark_row_skipped, item_id)
+                        else:
+                            snapshot = (
+                                capture_file_dates(full_path)
+                                if (eff_mtime or eff_ctime or eff_atime)
+                                else None
                             )
+                            new_nl_label = self._newline_label(
+                                self._detect_original_newline(final_content)
+                            )
+                            try:
+                                rel_path = self._compute_backup_relative_path(
+                                    full_path, base_root=search_root_snapshot
+                                )
+                                if backup_enabled:
+                                    saved_bk_root = self._create_backup_if_enabled(
+                                        full_path,
+                                        run_folder_name,
+                                        base_root=search_root_snapshot,
+                                        backup_root_override=current_bk_root,
+                                    )
+                                    if saved_bk_root:
+                                        current_bk_root = saved_bk_root
+                                        active_backup_root = saved_bk_root
+                                        did_backup = True
+                                        backed_up_records.append(
+                                            {
+                                                "rel_path": rel_path,
+                                                "full_path": full_path,
+                                                "count": count,
+                                            }
+                                        )
 
-                    with open(full_path, "w", encoding=used_enc, newline="") as f:
-                        f.write(final_content)
+                                with open(full_path, "w", encoding=used_enc, newline="") as f:
+                                    f.write(final_content)
 
-                    if snapshot is not None:
-                        restore_file_dates(
-                            full_path,
-                            snapshot,
-                            preserve_mtime=eff_mtime,
-                            preserve_ctime=eff_ctime,
-                            preserve_atime=eff_atime,
-                        )
+                                if snapshot is not None:
+                                    restore_file_dates(
+                                        full_path,
+                                        snapshot,
+                                        preserve_mtime=eff_mtime,
+                                        preserve_ctime=eff_ctime,
+                                        preserve_atime=eff_atime,
+                                    )
 
-                    replaced_files += 1
-                    total_replaced_count += count
-                    self._safe_ui_after(
-                        0, self._mark_row_replaced, item_id, count, used_enc, new_nl_label
-                    )
-                except OSError:
-                    error_files += 1
-                    self._safe_ui_after(0, self._mark_row_error, item_id)
+                                replaced_files += 1
+                                total_replaced_count += count
+                                self._safe_ui_after(
+                                    0,
+                                    self._mark_row_replaced,
+                                    item_id,
+                                    count,
+                                    used_enc,
+                                    new_nl_label,
+                                )
+                            except OSError:
+                                error_files += 1
+                                self._safe_ui_after(0, self._mark_row_error, item_id)
+
+                if processed_files % 10 == 0 or processed_files == total_targets:
+                    _publish_replace_progress()
         except Exception as exc:
             worker_error = f"{type(exc).__name__}: {exc}"
 
