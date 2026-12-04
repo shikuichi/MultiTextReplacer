@@ -1,4 +1,4 @@
-# MultiTextReplacer - 複数行テキスト一括置換 (Archived / End of Development)
+# MultiTextReplacer - 複数行テキスト一括置換 (Active Development)
 # Repository: https://github.com/shikuichi/MultiTextReplacer
 # License: GNU General Public License v3 (GPLv3)
 #
