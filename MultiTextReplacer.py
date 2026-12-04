@@ -1,5 +1,6 @@
 # Application: MultiTextReplacer - 複数行テキスト一括置換
-# Version: 1.1.0.0  # 2桁目(マイナー)を+1：D&D追加・検索読込・進捗表示などの機能追加と一連の改善を反映するため (2026-12-04)
+# Version: 1.1.0.0
+# 2桁目(マイナー)を+1：D&D追加・検索読込・進捗表示などの機能追加と一連の改善を反映するため (2026-12-05)
 # Copyright (c) 2016-2026 しくいちの散歩道
 # License: GNU General Public License v3 (GNUv3)
 # Repository: https://github.com/shikuichi/MultiTextReplacer
