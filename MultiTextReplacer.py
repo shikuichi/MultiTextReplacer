@@ -1,6 +1,6 @@
 # Application: MultiTextReplacer - 複数行テキスト一括置換
-# Version: 1.1.0.0
-# 2桁目(マイナー)を+1：D&D追加・検索読込・進捗表示などの機能追加と一連の改善を反映するため (2026-12-05)
+# Version: 1.2.0.0
+# 2桁目(マイナー)を+1：Deleteキー対応・一覧操作確認・レクチャーモード拡充＆終了時クリア機能追加のため (2026-12-05)
 # Copyright (c) 2016-2026 しくいちの散歩道
 # License: GNU General Public License v3 (GNUv3)
 # Repository: https://github.com/shikuichi/MultiTextReplacer
@@ -504,6 +504,7 @@ def apply_titlebar_color(win: tk.Misc, hex_color: str = "#ffffff"):
     except Exception:
         pass
 
+
 def _install_dropfiles_hook(
     widget: tk.Misc,
     kind: str,
@@ -657,7 +658,6 @@ class AntiAliasedCornerCache:
         img_sw = tk.PhotoImage(width=r, height=r, **img_kw)
         img_se = tk.PhotoImage(width=r, height=r, **img_kw)
 
-        # 8x8 スーパーサンプリングで外周と内周のアンチエイリアス階調を滑らかにする
         sub_offsets = [(i + 0.5) / 8.0 for i in range(8)]
         effective_bw = min(float(r) - 0.5, max(0.0, float(border_width)))
         outer_r = float(r)
@@ -739,6 +739,7 @@ class AntiAliasedCornerCache:
         cls._cache[key] = result
         return result
 
+
 def draw_smooth_rounded_box(
     canvas: tk.Canvas,
     width: int,
@@ -762,7 +763,6 @@ def draw_smooth_rounded_box(
         bg_outer, bg_inner, bd, r, border_width=float(bw), master=canvas
     )
 
-    # まず外側背景で塗りつぶし、中央・上下左右の枠と内部を順に描画したあと四隅画像を最前面に配置
     canvas.create_rectangle(0, 0, width, height, fill=bg_outer, outline="", width=0, tags=tag)
 
     if bw > 0 and border_color:
@@ -801,6 +801,7 @@ def draw_smooth_rounded_box(
 
     for corner_id in (id_nw, id_ne, id_sw, id_se):
         canvas.tag_raise(corner_id)
+
 
 class ModernScrollbar(tk.Canvas):
     """矢印ボタンのないピル型スクロールバー"""
@@ -991,6 +992,7 @@ class ModernScrollbar(tk.Canvas):
             self.create_image(x1, y2 - r, image=corners["sw"], anchor="nw")
             self.create_image(x2 - r, y2 - r, image=corners["se"], anchor="nw")
 
+
 class RoundedCard(tk.Canvas):
     """角丸カードコンテナ"""
 
@@ -1046,7 +1048,6 @@ class RoundedCard(tk.Canvas):
         fit_h = max(1, h - inset_y * 2)
         self.coords(self._win_id, inset_x, inset_y)
         self.itemconfigure(self._win_id, width=fit_w, height=fit_h)
-        # 四角い内枠が角丸外枠に食い込まないよう背面に配置
         self.tag_lower(self._win_id)
         self.tag_lower("card_bg", self._win_id)
 
@@ -1123,9 +1124,9 @@ class RoundedField(tk.Canvas):
         fit_h = max(1, h - inset_y * 2)
         self.coords(self._win_id, inset_x, inset_y)
         self.itemconfigure(self._win_id, width=fit_w, height=fit_h)
-        # 四角い内枠が角丸枠線に食い込まないよう背面に配置
         self.tag_lower(self._win_id)
         self.tag_lower("field_bg", self._win_id)
+
 
 class RoundedButton(tk.Canvas):
     """角丸ボタン"""
@@ -1214,6 +1215,10 @@ class RoundedButton(tk.Canvas):
     def set_state(self, state: str):
         self.state = state
         self.configure(cursor="hand2" if state == tk.NORMAL else "arrow")
+        self._redraw()
+
+    def set_text(self, text: str):
+        self.text = text
         self._redraw()
 
     def _on_enter(self, _):
@@ -1422,7 +1427,6 @@ class ModernCheckbutton(tk.Canvas):
             fill=text_fg,
             font=self.font,
         )
-
 
 class ModernPopupMenu(tk.Toplevel):
     """角丸枠・サブメニュー展開対応ポップアップメニュー"""
@@ -2143,6 +2147,7 @@ class ModernDialog(tk.Toplevel):
         confirm_text: str = "OK",
         cancel_text: str | None = None,
         confirm_variant: str = "primary",
+        wraplength: int = 460,
     ):
         super().__init__(parent)
         self.withdraw()
@@ -2192,7 +2197,7 @@ class ModernDialog(tk.Toplevel):
             text=message,
             justify=tk.LEFT,
             anchor="w",
-            wraplength=460,
+            wraplength=wraplength,
             bg="#ffffff",
             fg="#0f172a",
             font=("Meiryo UI", 9),
@@ -2202,7 +2207,6 @@ class ModernDialog(tk.Toplevel):
         btn_row = tk.Frame(outer, bg="#ffffff")
         btn_row.pack(fill=tk.X, pady=(18, 0))
 
-        # 長めのラベル（「ドロップされた項目のみにする」など）でもはみ出さないようボタン幅を確保
         cancel_btn_w = max(88, min(176, len(cancel_text or "") * 10 + 28))
         confirm_btn_w = max(88, min(176, len(confirm_text or "") * 10 + 28))
 
@@ -2258,8 +2262,16 @@ class ModernDialog(tk.Toplevel):
         self.destroy()
 
     @classmethod
-    def show_info(cls, parent: tk.Misc, title: str, message: str):
-        dlg = cls(parent, title, message, kind="info", confirm_text="OK", confirm_variant="primary")
+    def show_info(cls, parent: tk.Misc, title: str, message: str, wraplength: int = 460):
+        dlg = cls(
+            parent,
+            title,
+            message,
+            kind="info",
+            confirm_text="OK",
+            confirm_variant="primary",
+            wraplength=wraplength,
+        )
         parent.wait_window(dlg)
 
     @classmethod
@@ -2304,7 +2316,6 @@ class ModernDialog(tk.Toplevel):
         )
         parent.wait_window(dlg)
         return dlg.result
-
 
 class MultiTextReplacerApp:
     BG_APP = "#f3f5f9"
@@ -2415,8 +2426,8 @@ class MultiTextReplacerApp:
             self.root,
             "レクチャーモードのご案内",
             "このアプリの基本操作や使い方を案内するレクチャーモードです。\n"
-            "安全な練習用フォルダを使って、検索から一括置換までの流れを\n"
-            "順番に体験できます。レクチャーモードを開始しますか？\n"
+            "安全な練習用フォルダを使って、検索・一括置換・バックアップ復元などの\n"
+            "主要な流れを順番に体験できます。レクチャーモードを開始しますか？\n"
             f"{editing_note}\n"
             "※「ヘルプ」＞「レクチャーモード」から\n"
             " いつでも再実行できます。",
@@ -2493,6 +2504,10 @@ class MultiTextReplacerApp:
         self.beginner_mode = self.DEFAULT_BEGINNER_MODE == "1"
         self.demo_completed_once = self.DEFAULT_DEMO_COMPLETED_ONCE == "1"
         self._demo_temp_dir: str | None = None
+        self._demo_backup_dir: str | None = None
+        self._demo_created_backup_dirs: list[str] = []
+        self._demo_prev_backup_dir: str | None = None
+        self._demo_prev_backup_enabled: bool | None = None
         self.syntax_highlight_enabled = False
         self.syntax_language = self.DEFAULT_SYNTAX_LANG
         self.syntax_ext_file_path = self.DEFAULT_SYNTAX_EXT_PATH
@@ -4288,6 +4303,28 @@ class MultiTextReplacerApp:
         if isinstance(w, (tk.Text, tk.Entry)):
             self._last_editable_widget = w
 
+    def _on_toggle_auto_sizer(self):
+        enabled = self.auto_sizer_var.get()
+        self._set_setting("auto_sizer_enabled", "1" if enabled else "0")
+        self._apply_auto_sizer("equal", force=True)
+
+    def _apply_auto_sizer(self, mode: str, force: bool = False):
+        total_w = self.text_paned.winfo_width()
+        if total_w <= 100:
+            return
+        if not force and not self.auto_sizer_var.get():
+            target_x = int(total_w * self.DEFAULT_TEXT_PANED_RATIO)
+        elif mode == "before":
+            target_x = int(total_w * 0.65)
+        elif mode == "after":
+            target_x = int(total_w * 0.35)
+        else:
+            target_x = int(total_w * self.DEFAULT_TEXT_PANED_RATIO)
+        try:
+            self.text_paned.sash_place(0, target_x, 0)
+        except tk.TclError:
+            pass
+
     def _build_menubar(self):
         menus = [
             (
@@ -4334,17 +4371,17 @@ class MultiTextReplacerApp:
                 "リスト操作(L)",
                 "l",
                 [
-                    {"label": "すべてチェックを入れる", "command": self.ctx_check_all},
+                    {"label": "すべてチェックを入れる", "accelerator": "Ctrl+Shift+A", "command": self.ctx_check_all},
                     {"label": "チェック済みの行をリストから除外", "command": self.ctx_delete_checked},
-                    {"label": "チェック状態をすべて反転", "command": self.ctx_invert_checked},
+                    {"label": "チェック状態をすべて反転", "accelerator": "Ctrl+Shift+I", "command": self.ctx_invert_checked},
                     {"type": "separator"},
-                    {"label": "すべての行を選択", "command": self.ctx_select_all},
-                    {"label": "選択中の行をリストから除外", "command": self.ctx_delete_selected},
-                    {"label": "行の選択状態を反転", "command": self.ctx_invert_selection},
+                    {"label": "すべての行を選択", "accelerator": "Ctrl+A", "command": self.ctx_select_all},
+                    {"label": "選択中の行をリストから除外", "accelerator": "Delete", "command": self.ctx_delete_selected},
+                    {"label": "行の選択状態を反転", "accelerator": "Ctrl+I", "command": self.ctx_invert_selection},
                     {"type": "separator"},
                     {"label": "選択中の行にチェックを入れる", "command": self.ctx_check_selected},
                     {"label": "選択中の行のチェックを外す", "command": self.ctx_uncheck_selected},
-                    {"label": "選択中の行のチェックを反転", "command": self.ctx_invert_selected_check},
+                    {"label": "選択中の行のチェックを反転", "accelerator": "Space", "command": self.ctx_invert_selected_check},
                 ],
             ),
             (
@@ -4519,21 +4556,194 @@ class MultiTextReplacerApp:
             title, body = guides[topic]
             ModernDialog.show_info(self.root, title, body)
 
-    def _cleanup_demo_temp_dir(self):
-        if self._demo_temp_dir and os.path.isdir(self._demo_temp_dir):
+    def _show_demo_banner(self, step_title: str, guide_text: str, on_close_cb):
+        self._hide_demo_banner()
+        banner = tk.Frame(
+            self.root,
+            bg="#eff6ff",
+            highlightbackground="#93c5fd",
+            highlightthickness=1,
+            padx=12,
+            pady=6,
+        )
+        banner.pack(side=tk.TOP, fill=tk.X, padx=12, pady=(6, 0))
+        self._demo_banner = banner
+
+        left_col = tk.Frame(banner, bg="#eff6ff")
+        left_col.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        tk.Label(
+            left_col,
+            text=f"【レクチャー中】{step_title}",
+            anchor="w",
+            bg="#eff6ff",
+            fg=self.ACCENT_BLUE,
+            font=("Meiryo UI", 9, "bold"),
+        ).pack(fill=tk.X)
+
+        tk.Label(
+            left_col,
+            text=guide_text,
+            anchor="w",
+            justify=tk.LEFT,
+            bg="#eff6ff",
+            fg=self.TEXT_MAIN,
+            font=("Meiryo UI", 8),
+        ).pack(fill=tk.X)
+
+        RoundedButton(
+            banner,
+            text="レクチャー終了",
+            command=on_close_cb,
+            bg_outer="#eff6ff",
+            variant="secondary",
+            width=104,
+            height=26,
+            radius=7,
+            font=("Meiryo UI", 8, "bold"),
+        ).pack(side=tk.RIGHT, padx=(10, 0))
+
+    def _hide_demo_banner(self):
+        banner = getattr(self, "_demo_banner", None)
+        if banner is not None:
             try:
-                shutil.rmtree(self._demo_temp_dir, ignore_errors=True)
+                if banner.winfo_exists():
+                    banner.destroy()
+            except tk.TclError:
+                pass
+        self._demo_banner = None
+        if self._is_ui_alive():
+            try:
+                self.root.update_idletasks()
+            except tk.TclError:
+                pass
+
+    @staticmethod
+    def _remove_readonly_and_rmtree(target_dir: str):
+        if not target_dir or not os.path.exists(target_dir):
+            return
+
+        def _handle_remove_readonly(func, path, _exc_info):
+            try:
+                os.chmod(path, 0o700)
+                func(path)
             except OSError:
                 pass
-        self._demo_temp_dir = None
 
-    def _prepare_demo_sample_dir(self) -> str:
+        shutil.rmtree(target_dir, onerror=_handle_remove_readonly)
+
+    def _cleanup_demo_backup_data(self):
+        """レクチャーモード中に作成された練習用バックアップデータを削除"""
+        tracked_dirs = list(getattr(self, "_demo_created_backup_dirs", []) or [])
+        demo_bk_dir = getattr(self, "_demo_backup_dir", None)
+        demo_temp_dir = getattr(self, "_demo_temp_dir", None)
+        prev_bk_dir = getattr(self, "_demo_prev_backup_dir", None)
+
+        if demo_bk_dir:
+            tracked_dirs.append(demo_bk_dir)
+
+        seen_targets: set[str] = set()
+        for t_path in tracked_dirs:
+            if not t_path:
+                continue
+            norm_t = os.path.normcase(os.path.abspath(t_path))
+            if norm_t in seen_targets:
+                continue
+            seen_targets.add(norm_t)
+            if os.path.exists(t_path):
+                self._remove_readonly_and_rmtree(t_path)
+
+        if demo_temp_dir and os.path.isdir(demo_temp_dir):
+            for root_p, dirs, _ in os.walk(demo_temp_dir, topdown=False):
+                for dname in dirs:
+                    if self._is_backup_managed_folder_name(dname) or "backup" in dname.lower():
+                        self._remove_readonly_and_rmtree(os.path.join(root_p, dname))
+
+        candidate_roots = [
+            prev_bk_dir,
+            self._get_backup_root_dir(),
+            get_user_backup_dir(),
+            os.path.normpath(os.path.join(self.app_base_dir, "backups")),
+        ]
+        seen_roots: set[str] = set()
+        for b_root in candidate_roots:
+            if not b_root:
+                continue
+            norm_root = os.path.normcase(os.path.abspath(b_root))
+            if norm_root in seen_roots:
+                continue
+            seen_roots.add(norm_root)
+            if not os.path.isdir(b_root):
+                continue
+            try:
+                for dname in os.listdir(b_root):
+                    if not self._is_backup_managed_folder_name(dname):
+                        continue
+                    full_d = os.path.join(b_root, dname)
+                    if not os.path.isdir(full_d):
+                        continue
+                    info = self._parse_backup_info(full_d)
+                    memo_str = str(info.get("memo", ""))
+                    root_str = str(info.get("search_root", ""))
+                    is_demo_bk = (
+                        "demo" in dname.lower()
+                        or "レクチャー" in memo_str
+                        or (demo_temp_dir and os.path.normcase(demo_temp_dir) in os.path.normcase(root_str))
+                    )
+                    if is_demo_bk:
+                        self._remove_readonly_and_rmtree(full_d)
+            except OSError:
+                pass
+
+        self._demo_created_backup_dirs = []
+
+    def _cleanup_demo_temp_dir(self):
+        self._cleanup_demo_backup_data()
+        if getattr(self, "_demo_prev_backup_dir", None) is not None:
+            self.backup_dir_path = self._demo_prev_backup_dir
+            self._demo_prev_backup_dir = None
+        if getattr(self, "_demo_prev_backup_enabled", None) is not None:
+            self.backup_enabled = self._demo_prev_backup_enabled
+            self._demo_prev_backup_enabled = None
+        demo_dir = getattr(self, "_demo_temp_dir", None)
+        if demo_dir and os.path.isdir(demo_dir):
+            self._remove_readonly_and_rmtree(demo_dir)
+        self._demo_temp_dir = None
+        self._demo_backup_dir = None
+
+    def _clear_demo_screen_state(self, demo_preset_name: str | None = None):
+        self._hide_demo_banner()
+        if demo_preset_name:
+            try:
+                self._delete_preset_from_db(demo_preset_name)
+            except Exception:
+                pass
+        try:
+            self.dir_var.set("")
+            self.before_text.delete("1.0", tk.END)
+            self.after_text.delete("1.0", tk.END)
+            self.clear_file_list()
+            self.before_text.edit_reset()
+            self.before_text.edit_modified(False)
+            self.after_text.edit_reset()
+            self.after_text.edit_modified(False)
+            self._refresh_undo_redo_buttons()
+            self._apply_text_decorations_all()
+        except tk.TclError:
+            pass
+        self._cleanup_demo_temp_dir()
+        self.status_msg_var.set("レクチャーモードを終了し、画面表示・バックアップ・練習データを片付けました")
+
+    def _prepare_demo_sample_dir(self) -> tuple[str, str]:
         self._cleanup_demo_temp_dir()
         base_tmp = tempfile.mkdtemp(prefix="mtr_demo_")
         self._demo_temp_dir = base_tmp
         sample_dir = os.path.join(base_tmp, "sample_site")
+        demo_bk_dir = os.path.join(base_tmp, "demo_backups")
+        self._demo_backup_dir = demo_bk_dir
         os.makedirs(os.path.join(sample_dir, "pages"), exist_ok=True)
         os.makedirs(os.path.join(sample_dir, "node_modules"), exist_ok=True)
+        os.makedirs(demo_bk_dir, exist_ok=True)
 
         with open(os.path.join(sample_dir, "index.html"), "w", encoding="utf-8", newline="\n") as f:
             f.write(
@@ -4561,7 +4771,223 @@ class MultiTextReplacerApp:
         ) as f:
             f.write("<p>旧ブランド名（除外フォルダのため対象外）</p>\n")
 
-        return sample_dir
+        self._demo_prev_backup_dir = self.backup_dir_path
+        self._demo_prev_backup_enabled = self.backup_enabled
+        self.backup_dir_path = demo_bk_dir
+        self.backup_enabled = True
+        return sample_dir, demo_bk_dir
+
+    def _ensure_demo_backup_exists(
+        self, sample_dir: str, demo_bk_dir: str, search_sample: str, replace_sample: str
+    ) -> str:
+        """デモ用バックアップ世代が未作成の場合は即座に生成してフォルダパスを返す"""
+        os.makedirs(demo_bk_dir, exist_ok=True)
+        existing = [
+            os.path.join(demo_bk_dir, d)
+            for d in os.listdir(demo_bk_dir)
+            if self._is_backup_managed_folder_name(d)
+            and os.path.isdir(os.path.join(demo_bk_dir, d))
+        ]
+        if existing:
+            existing.sort(key=lambda p: (os.path.getmtime(p), os.path.basename(p)), reverse=True)
+            return existing[0]
+
+        run_name = f"{_BACKUP_FOLDER_PREFIX}demo_step"
+        backed_records: list[dict] = []
+        rel_targets = ["index.html", os.path.join("pages", "about.html")]
+        for rel_p in rel_targets:
+            fp = os.path.join(sample_dir, rel_p)
+            if not os.path.isfile(fp):
+                continue
+            bk_dest = os.path.join(demo_bk_dir, run_name, rel_p)
+            os.makedirs(os.path.dirname(bk_dest), exist_ok=True)
+            with open(fp, "r", encoding="utf-8", newline="") as rf:
+                cur_txt = rf.read()
+            orig_txt = cur_txt.replace(replace_sample, search_sample)
+            with open(bk_dest, "w", encoding="utf-8", newline="\n") as bf:
+                bf.write(orig_txt)
+            backed_records.append(
+                {"rel_path": rel_p, "full_path": fp, "count": max(1, orig_txt.count(search_sample))}
+            )
+
+        if backed_records:
+            self._write_backup_metadata(
+                run_folder_name=run_name,
+                search_root=sample_dir,
+                search_str=search_sample,
+                replace_str=replace_sample,
+                backed_up_records=backed_records,
+                stopped=False,
+                memo="レクチャーモード練習バックアップ",
+                backup_root_override=demo_bk_dir,
+                filter_text="*.html",
+                exclude_text="node_modules;.git",
+                encoding_text="自動判別",
+                newline_text="変更しない",
+                date_summary=self._get_date_mode_summary(),
+            )
+        gen_path = os.path.join(demo_bk_dir, run_name)
+        if gen_path not in self._demo_created_backup_dirs:
+            self._demo_created_backup_dirs.append(gen_path)
+        return gen_path
+        return os.path.join(demo_bk_dir, run_name)
+
+    def _open_demo_backup_restore_dialog(
+        self,
+        demo_bk_dir: str,
+        parent_dlg: tk.Toplevel,
+        sample_dir: str | None = None,
+        search_sample: str = "旧ブランド名",
+        replace_sample: str = "新ブランド名（レクチャー置換済）",
+    ):
+        os.makedirs(demo_bk_dir, exist_ok=True)
+        generations: list[str] = [
+            os.path.join(demo_bk_dir, d)
+            for d in os.listdir(demo_bk_dir)
+            if self._is_backup_managed_folder_name(d)
+            and os.path.isdir(os.path.join(demo_bk_dir, d))
+        ]
+        if not generations and sample_dir:
+            gen_path = self._ensure_demo_backup_exists(
+                sample_dir, demo_bk_dir, search_sample, replace_sample
+            )
+            if os.path.isdir(gen_path):
+                generations.append(gen_path)
+
+        generations.sort(key=lambda p: (os.path.getmtime(p), os.path.basename(p)), reverse=True)
+        if not generations:
+            ModernDialog.show_warning(
+                parent_dlg,
+                "バックアップ未検出",
+                f"レクチャー用のバックアップ世代が見つかりませんでした:\n{demo_bk_dir}",
+            )
+            return
+
+        dlg = tk.Toplevel(parent_dlg)
+        dlg.title("バックアップから復元（レクチャー体験）")
+        dlg.geometry("700x430")
+        dlg.configure(bg=self.BG_CARD)
+        dlg.transient(parent_dlg)
+        dlg.grab_set()
+        apply_titlebar_color(dlg, self.BG_CARD)
+
+        frame = tk.Frame(dlg, bg=self.BG_CARD, padx=16, pady=14)
+        frame.pack(fill=tk.BOTH, expand=True)
+
+        tk.Label(
+            frame,
+            text="1. 復元するバックアップ世代を選択してください",
+            bg=self.BG_CARD,
+            fg=self.TEXT_MAIN,
+            font=("Meiryo UI", 9, "bold"),
+        ).pack(anchor="w", pady=(0, 4))
+
+        lb = tk.Listbox(
+            frame,
+            font=("Meiryo UI", 9),
+            bg=self.BG_SURFACE,
+            fg=self.TEXT_MAIN,
+            selectbackground="#eff6ff",
+            selectforeground=self.ACCENT_BLUE,
+            exportselection=False,
+            relief=tk.SOLID,
+            bd=1,
+            height=3,
+        )
+        lb.pack(fill=tk.X, pady=(0, 8))
+
+        for g_path in generations:
+            meta = self._parse_backup_info(g_path)
+            dt_str = meta["created_at"] or datetime.datetime.fromtimestamp(
+                os.path.getmtime(g_path)
+            ).strftime("%Y-%m-%d %H:%M:%S")
+            lb.insert(tk.END, f"{os.path.basename(g_path)}  |  {dt_str}  |  {meta['count_text']}")
+
+        tk.Label(
+            frame,
+            text="2. 復元するファイルを選択して「選択ファイルを復元」を押してください",
+            bg=self.BG_CARD,
+            fg=self.TEXT_SUB,
+            font=("Meiryo UI", 8),
+        ).pack(anchor="w", pady=(0, 2))
+
+        file_lb = tk.Listbox(
+            frame,
+            font=("Consolas", 9),
+            bg=self.BG_SURFACE,
+            fg=self.TEXT_MAIN,
+            selectbackground="#eff6ff",
+            selectforeground=self.ACCENT_BLUE,
+            selectmode=tk.EXTENDED,
+            exportselection=False,
+            relief=tk.SOLID,
+            bd=1,
+            height=7,
+        )
+        file_lb.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
+
+        pairs = self._collect_backup_restore_entries(generations[0])
+        for _, dst_p in pairs:
+            file_lb.insert(tk.END, dst_p)
+        if pairs:
+            lb.selection_set(0)
+            file_lb.selection_set(0, tk.END)
+
+        def do_demo_restore():
+            picked = list(file_lb.curselection())
+            target_pairs = [pairs[i] for i in picked if 0 <= i < len(pairs)] or list(pairs)
+            restored_paths: list[str] = []
+            for src_f, dst_f in target_pairs:
+                if os.path.isfile(src_f):
+                    os.makedirs(os.path.dirname(dst_f), exist_ok=True)
+                    shutil.copy2(src_f, dst_f)
+                    restored_paths.append(dst_f)
+            self._sync_restored_targets_in_list(restored_paths)
+            self.status_msg_var.set(
+                f"バックアップから {len(restored_paths)} 件を復元しました（一覧の「状態」を確認）"
+            )
+            dlg.destroy()
+            ModernDialog.show_success(
+                parent_dlg,
+                "復元体験完了",
+                f"{len(restored_paths)} 件のファイルを元の状態へ復元しました。\n"
+                "メイン画面の一覧で「状態」が「復元済」に変わったことを確認してください。",
+            )
+
+        btn_row = tk.Frame(frame, bg=self.BG_CARD)
+        btn_row.pack(fill=tk.X)
+
+        RoundedButton(
+            btn_row,
+            text="閉じる",
+            command=dlg.destroy,
+            bg_outer=self.BG_CARD,
+            variant="secondary",
+            width=82,
+            height=28,
+            radius=7,
+        ).pack(side=tk.RIGHT)
+
+        RoundedButton(
+            btn_row,
+            text="選択ファイルを復元",
+            command=do_demo_restore,
+            bg_outer=self.BG_CARD,
+            variant="primary",
+            width=142,
+            height=28,
+            radius=7,
+            font=("Meiryo UI", 9, "bold"),
+        ).pack(side=tk.RIGHT, padx=(0, 6))
+
+        dlg.update_idletasks()
+        px = parent_dlg.winfo_rootx() + (parent_dlg.winfo_width() - dlg.winfo_width()) // 2
+        py = parent_dlg.winfo_rooty() + (parent_dlg.winfo_height() - dlg.winfo_height()) // 2
+        dlg.geometry(f"+{max(20, px)}+{max(20, py)}")
+        parent_dlg.lift()
+        dlg.lift()
+        dlg.focus_force()
+        parent_dlg.wait_window(dlg)
 
     def start_interactive_demo(self, skip_editing_confirm: bool = False):
         if self.is_running:
@@ -4584,13 +5010,14 @@ class MultiTextReplacerApp:
             if not proceed:
                 return
 
-        sample_dir = self._prepare_demo_sample_dir()
+        sample_dir, demo_bk_dir = self._prepare_demo_sample_dir()
         search_sample = "旧ブランド名"
         replace_sample = "新ブランド名（レクチャー置換済）"
+        demo_preset_name = "レクチャー練習プリセット"
 
         dlg = tk.Toplevel(self.root)
-        dlg.title("レクチャーモード - ステップ体験")
-        dlg.geometry("560x360")
+        dlg.title("レクチャーモード - 機能網羅ガイド")
+        dlg.geometry("590x400")
         dlg.resizable(False, False)
         dlg.configure(bg=self.BG_CARD)
         dlg.transient(self.root)
@@ -4601,34 +5028,56 @@ class MultiTextReplacerApp:
 
         steps = [
             (
-                "STEP 1 / 4：レクチャーモード（練習用データの準備）",
-                f"レクチャーモードでは、実際の操作手順をステップごとに案内します。\n"
-                f"練習用のフォルダとサンプルファイルを一時的に作成しました。\n"
-                f"（パソコンの大切なデータは書き換わらないのでご安心ください）\n\n"
-                f"・練習用フォルダ: {sample_dir}\n"
-                f"・検索する言葉: 「{search_sample}」\n"
-                f"・置き換える言葉: 「{replace_sample}」\n"
-                f"※サブフォルダ（pages/）も対象にし、不要なフォルダ（node_modules/）は自動でスキップします。\n\n"
-                "「次へ」を押すと、これらの条件が画面に自動入力されます。",
+                "STEP 1 / 7：練習環境と検索・置換条件の入力",
+                "パソコンの既存ファイルを傷つけないよう、一時フォルダに練習用HTMLを作成しました。\n\n"
+                f"・練習フォルダ: {sample_dir}\n"
+                f"・バックアップ先: {demo_bk_dir}\n"
+                f"・検索テキスト: 「{search_sample}」\n"
+                f"・置換後テキスト: 「{replace_sample}」\n\n"
+                "「次へ」を押すと、左側の条件欄と右側のテキスト欄にサンプルが入力されます。",
+                "左側「検索対象と条件」と右側「置換テキストの編集」にサンプル条件を入力しました。",
             ),
             (
-                "STEP 2 / 4：書き換えるファイルを探す",
-                "画面に検索条件とフォルダが入力されました！\n\n"
-                "「次へ」を押すと、条件に合うファイル（index.html など）を探し出し、\n"
-                "下の「抽出ファイル一覧」にリストアップします。",
+                "STEP 2 / 7：プリセット保存・読込の体験",
+                "よく使う検索・置換テキストの組み合わせは「プリセット」として保存できます。\n\n"
+                f"「次へ」を押すと、プリセット「{demo_preset_name}」を保存し、\n"
+                "一度テキスト欄を空にしてからプリセットを再読込する動きを体験できます。",
+                f"プリセット「{demo_preset_name}」の保存と再読込を体験しました。",
             ),
             (
-                "STEP 3 / 4：まとめて書き換えて結果を見る",
-                "対象のファイルが見つかりました！\n\n"
-                "「次へ」を押すと、見つかったファイルの中身をまとめて書き換えます。\n"
-                "一覧の状態が「置換済」に変わるのをぜひ確認してみてください。",
+                "STEP 3 / 7：対象ファイルの検索（サブフォルダ・除外反映）",
+                "「次へ」を押すと、対象フォルダとサブフォルダ（pages/about.html）から\n"
+                "一致ファイルを抽出し、除外フォルダ（node_modules/ignored.html）を省いた\n"
+                "結果を下の「抽出ファイル一覧」に表示します。",
+                "抽出ファイル一覧に一致ファイルが表示されました（node_modules は除外）。",
             ),
             (
-                "STEP 4 / 4：レクチャー完了！",
-                "お疲れさまでした！一連の基本操作はこれでバッチリです。\n\n"
-                "💡 実際に使うときのポイント\n"
-                "・大切なファイルを書き換える前に、対象フォルダと「置換前プレビュー」を必ず確認しましょう。\n"
-                "・もう一度確認したいときは、いつでも「ヘルプ」→「レクチャーモード」からやり直せます。",
+                "STEP 4 / 7：置換前プレビューで差分を確認",
+                "書き換える前に「置換前プレビュー」で変更箇所を確認できます。\n\n"
+                "「次へ」を押すと差分プレビュー画面が開きます。\n"
+                "赤（削除/置換前）と緑（追加/置換後）の表示を確認して閉じてください。",
+                "置換前プレビュー画面で変更前後の差分を確認しました。",
+            ),
+            (
+                "STEP 5 / 7：バックアップ作成と一括置換の実行",
+                "「次へ」を押すと、元ファイルをバックアップフォルダへ保存したうえで\n"
+                "一括置換を実行します。一覧の「状態」が「置換済」に変わります。",
+                "バックアップを保存し、一括置換を実行しました（一覧が「置換済」に更新）。",
+            ),
+            (
+                "STEP 6 / 7：バックアップからの復元を体験",
+                "間違えて置換してしまった場合でも、バックアップから元の状態へ戻せます。\n\n"
+                "「次へ」を押すと専用の復元ダイアログが開きます。\n"
+                "「選択ファイルを復元」を押して、元に戻す操作を体験してください。",
+                "バックアップ復元ダイアログで元ファイルを復元しました。",
+            ),
+            (
+                "STEP 7 / 7：レクチャーモードの終了",
+                "検索 → プリセット → プレビュー → 一括置換 → バックアップ復元の\n"
+                "すべてのステップを体験できました。\n\n"
+                "下の「レクチャーモードを終了する」ボタンを押すと、\n"
+                "レクチャー用の入力欄・一覧・一時フォルダ・練習用プリセットを片付けて終了します。",
+                "レクチャー完了です。「レクチャーモードを終了する」を押して終了してください。",
             ),
         ]
 
@@ -4650,7 +5099,7 @@ class MultiTextReplacerApp:
             text=steps[0][1],
             justify=tk.LEFT,
             anchor="nw",
-            wraplength=510,
+            wraplength=540,
             bg=self.BG_SURFACE,
             fg=self.TEXT_MAIN,
             font=("Meiryo UI", 9),
@@ -4662,11 +5111,11 @@ class MultiTextReplacerApp:
         btn_row = tk.Frame(frame, bg=self.BG_CARD)
         btn_row.pack(fill=tk.X)
 
-        def close_demo():
+        def finish_and_cleanup_demo():
             self.demo_completed_once = True
             self._set_setting("demo_completed_once", "1")
+            self._clear_demo_screen_state(demo_preset_name=demo_preset_name)
             self._save_all_ui_state_now()
-            self._cleanup_demo_temp_dir()
             dlg.destroy()
 
         def run_step_action():
@@ -4676,12 +5125,22 @@ class MultiTextReplacerApp:
                 self.sub_var.set(True)
                 self.filter_var.set("*.html")
                 self.exclude_var.set("node_modules;.git")
-                self.before_text.delete("1.0", tk.END)
-                self.before_text.insert("1.0", search_sample)
-                self.after_text.delete("1.0", tk.END)
-                self.after_text.insert("1.0", replace_sample)
-                self._apply_text_decorations_all()
+                self._replace_text_widget_content(self.before_text, search_sample)
+                self._replace_text_widget_content(self.after_text, replace_sample)
+                self._show_demo_banner(steps[0][0], steps[0][2], finish_and_cleanup_demo)
+                self.status_msg_var.set("レクチャーSTEP 1: 練習用条件を入力しました")
             elif idx == 1:
+                self._save_preset_to_db(demo_preset_name, search_sample, replace_sample)
+                self.before_text.delete("1.0", tk.END)
+                self.after_text.delete("1.0", tk.END)
+                presets = {p["name"]: p for p in self._get_presets()}
+                if demo_preset_name in presets:
+                    self._apply_preset_record(presets[demo_preset_name])
+                self._show_demo_banner(steps[1][0], steps[1][2], finish_and_cleanup_demo)
+                self.status_msg_var.set(
+                    f"レクチャーSTEP 2: プリセット「{demo_preset_name}」を保存・読込しました"
+                )
+            elif idx == 2:
                 self.clear_file_list()
                 self._append_tree_row(
                     "index.html",
@@ -4699,13 +5158,33 @@ class MultiTextReplacerApp:
                     "utf-8",
                     "LF",
                 )
-                self.status_msg_var.set("レクチャー検索完了: 2ファイル（合計3箇所）を抽出しました")
-            elif idx == 2:
+                self._show_demo_banner(steps[2][0], steps[2][2], finish_and_cleanup_demo)
+                self.status_msg_var.set("レクチャーSTEP 3: 2ファイル（合計3箇所）を抽出しました")
+            elif idx == 3:
+                self.open_replace_preview_dialog(proceed_to_replace=False)
+                self._show_demo_banner(steps[3][0], steps[3][2], finish_and_cleanup_demo)
+                self.status_msg_var.set("レクチャーSTEP 4: 置換前プレビューを確認しました")
+            elif idx == 4:
+                run_name = f"{_BACKUP_FOLDER_PREFIX}demo_step"
+                backed_records: list[dict] = []
                 for iid, info in self.item_data.items():
                     fp = info["full_path"]
                     try:
                         with open(fp, "r", encoding="utf-8", newline="") as rf:
                             txt = rf.read()
+                        cnt = txt.count(search_sample)
+                        if cnt > 0 and self._demo_backup_dir:
+                            rel_p = self._compute_backup_relative_path(fp, base_root=sample_dir)
+                            saved_root = self._create_backup_if_enabled(
+                                fp,
+                                run_name,
+                                base_root=sample_dir,
+                                backup_root_override=self._demo_backup_dir,
+                            )
+                            if saved_root:
+                                backed_records.append(
+                                    {"rel_path": rel_p, "full_path": fp, "count": cnt}
+                                )
                         with open(fp, "w", encoding="utf-8", newline="") as wf:
                             wf.write(txt.replace(search_sample, replace_sample))
                         vals = list(self.tree.item(iid, "values"))
@@ -4713,30 +5192,74 @@ class MultiTextReplacerApp:
                         self.tree.item(iid, values=vals)
                     except OSError:
                         pass
-                self.status_msg_var.set("レクチャー置換完了: 2ファイルを更新しました")
+                if self._demo_backup_dir:
+                    created_gen_dir = os.path.join(self._demo_backup_dir, run_name)
+                    self._demo_created_backup_dirs.append(created_gen_dir)
+                if backed_records and self._demo_backup_dir:
+                    self._write_backup_metadata(
+                        run_folder_name=run_name,
+                        search_root=sample_dir,
+                        search_str=search_sample,
+                        replace_str=replace_sample,
+                        backed_up_records=backed_records,
+                        stopped=False,
+                        memo="レクチャーモード練習バックアップ",
+                        backup_root_override=self._demo_backup_dir,
+                        filter_text="*.html",
+                        exclude_text="node_modules;.git",
+                        encoding_text="自動判別",
+                        newline_text="変更しない",
+                        date_summary=self._get_date_mode_summary(),
+                    )
+                self._show_demo_banner(steps[4][0], steps[4][2], finish_and_cleanup_demo)
+                self.status_msg_var.set("レクチャーSTEP 5: バックアップ保存＆一括置換を実行しました")
+            elif idx == 5:
+                self._open_demo_backup_restore_dialog(
+                    demo_bk_dir,
+                    dlg,
+                    sample_dir=sample_dir,
+                    search_sample=search_sample,
+                    replace_sample=replace_sample,
+                )
+                self._show_demo_banner(steps[5][0], steps[5][2], finish_and_cleanup_demo)
+                self.status_msg_var.set("レクチャーSTEP 6: バックアップ復元を体験しました")
+            elif idx == 6:
                 self.demo_completed_once = True
                 self._set_setting("demo_completed_once", "1")
+                finish_and_cleanup_demo()
+                return
 
             if idx + 1 < len(steps):
                 step_idx["cur"] = idx + 1
-                t_next, b_next = steps[step_idx["cur"]]
+                t_next, b_next, _ = steps[step_idx["cur"]]
                 lbl_step_title.config(text=t_next)
                 lbl_step_body.config(text=b_next)
-                if step_idx["cur"] == len(steps) - 1:
-                    btn_next.config(text="完了して閉じる")
+                _sync_step_buttons(step_idx["cur"])
             else:
-                close_demo()
+                finish_and_cleanup_demo()
 
-        RoundedButton(
+        btn_exit_only = RoundedButton(
             btn_row,
-            text="終了",
-            command=close_demo,
+            text="レクチャーモードを終了する",
+            command=finish_and_cleanup_demo,
             bg_outer=self.BG_CARD,
-            variant="secondary",
-            width=82,
+            variant="primary",
+            width=196,
             height=30,
             radius=8,
-        ).pack(side=tk.RIGHT)
+            font=("Meiryo UI", 9, "bold"),
+        )
+
+        btn_exit_sub = RoundedButton(
+            btn_row,
+            text="終了する",
+            command=finish_and_cleanup_demo,
+            bg_outer=self.BG_CARD,
+            variant="secondary",
+            width=102,
+            height=30,
+            radius=8,
+        )
 
         btn_next = RoundedButton(
             btn_row,
@@ -4744,14 +5267,25 @@ class MultiTextReplacerApp:
             command=run_step_action,
             bg_outer=self.BG_CARD,
             variant="primary",
-            width=156,
+            width=166,
             height=30,
             radius=8,
             font=("Meiryo UI", 9, "bold"),
         )
-        btn_next.pack(side=tk.RIGHT, padx=(0, 8))
 
-        dlg.protocol("WM_DELETE_WINDOW", close_demo)
+        def _sync_step_buttons(cur_idx: int):
+            btn_exit_only.pack_forget()
+            btn_exit_sub.pack_forget()
+            btn_next.pack_forget()
+            if cur_idx >= len(steps) - 1:
+                btn_exit_only.pack(side=tk.RIGHT)
+            else:
+                btn_exit_sub.pack(side=tk.RIGHT)
+                btn_next.pack(side=tk.RIGHT, padx=(0, 8))
+
+        _sync_step_buttons(0)
+
+        dlg.protocol("WM_DELETE_WINDOW", finish_and_cleanup_demo)
         dlg.update_idletasks()
         px = self.root.winfo_rootx() + (self.root.winfo_width() - dlg.winfo_width()) // 2
         py = self.root.winfo_rooty() + (self.root.winfo_height() - dlg.winfo_height()) // 2
@@ -5362,22 +5896,6 @@ class MultiTextReplacerApp:
             self.tree.heading(col_id, text=col_title)
             self.tree.column(col_id, width=col_width, minwidth=36, anchor=col_anchor, stretch=True)
 
-        vsb = ModernScrollbar(
-            self.tree_frame,
-            orient=tk.VERTICAL,
-            command=self.tree.yview,
-            bg_track=self.BG_CARD,
-            thickness=9,
-            always_show=False,
-        )
-        hsb = ModernScrollbar(
-            self.tree_frame,
-            orient=tk.HORIZONTAL,
-            command=self._on_tree_xscroll,
-            bg_track=self.BG_CARD,
-            thickness=9,
-            always_show=False,
-        )
         self.tree_vsb = ModernScrollbar(
             self.tree_frame,
             orient=tk.VERTICAL,
@@ -5406,6 +5924,13 @@ class MultiTextReplacerApp:
 
         self.tree.bind("<Button-1>", self._on_tree_click)
         self.tree.bind("<space>", self._on_tree_space)
+        self.tree.bind("<Delete>", self._on_tree_delete_key)
+        self.tree.bind("<Control-a>", self._on_tree_select_all_key)
+        self.tree.bind("<Control-A>", self._on_tree_select_all_key)
+        self.tree.bind("<Control-i>", self._on_tree_invert_selection_key)
+        self.tree.bind("<Control-I>", self._on_tree_invert_selection_key)
+        self.tree.bind("<Control-Shift-A>", self._on_tree_check_all_key)
+        self.tree.bind("<Control-Shift-I>", self._on_tree_invert_checked_key)
         self.tree.bind("<Double-1>", self._on_tree_double_click)
         self.tree.bind("<Button-3>", self._on_tree_right_click)
         self.tree.bind("<Configure>", self._on_tree_geometry_changed)
@@ -5663,6 +6188,11 @@ class MultiTextReplacerApp:
             font=("Meiryo UI", 9, "bold"),
         ).pack(side=tk.RIGHT)
 
+        dlg.update_idletasks()
+        px = self.root.winfo_rootx() + (self.root.winfo_width() - dlg.winfo_width()) // 2
+        py = self.root.winfo_rooty() + (self.root.winfo_height() - dlg.winfo_height()) // 2
+        dlg.geometry(f"+{max(20, px)}+{max(20, py)}")
+
     def _refresh_row_stripes(self):
         for idx, item_id in enumerate(self.tree.get_children()):
             tag = "evenrow" if idx % 2 == 0 else "oddrow"
@@ -5762,7 +6292,6 @@ class MultiTextReplacerApp:
             other_w.bind("<FocusIn>", lambda e: self._apply_auto_sizer("equal"), add="+")
 
     def _enable_drag_and_drop(self):
-        """対象フォルダ欄・テキスト欄・抽出ファイル一覧への Windows D&D (WM_DROPFILES) を有効化"""
         if not hasattr(self, "_dnd_wndprocs"):
             self._dnd_wndprocs = []
 
@@ -5784,7 +6313,6 @@ class MultiTextReplacerApp:
     def _maybe_convert_dependent_entities(
         self, text: str, context_label: str, parent_win: tk.Misc | None = None
     ) -> str:
-        """設定有効時のみ機種依存文字を検出し、ダイアログ確認後に文字実体参照へ変換"""
         if not self.entity_convert_enabled or not text:
             return text
         found = find_machine_dependent_chars(text)
@@ -5908,7 +6436,6 @@ class MultiTextReplacerApp:
                 else ""
             )
 
-            # 1ファイルのみD&Dされた場合、ファイル内のテキストを「検索するテキスト」に読み込むか確認できる
             if len(file_candidates) == 1:
                 load_as_query = ModernDialog.ask_yes_no(
                     self.root,
@@ -6223,6 +6750,8 @@ class MultiTextReplacerApp:
         elif isinstance(w, tk.Entry):
             if w.selection_present():
                 w.delete(tk.SEL_FIRST, tk.SEL_LAST)
+        elif w == self.tree:
+            self.ctx_delete_selected()
 
     def edit_select_all(self):
         w = self._get_active_editable_widget()
@@ -6238,27 +6767,25 @@ class MultiTextReplacerApp:
         elif w == self.tree:
             self.ctx_select_all()
 
-    def _on_toggle_auto_sizer(self):
-        enabled = self.auto_sizer_var.get()
-        self._set_setting("auto_sizer_enabled", "1" if enabled else "0")
-        self._apply_auto_sizer("equal", force=True)
+    def _on_tree_delete_key(self, _event):
+        self.ctx_delete_selected()
+        return "break"
 
-    def _apply_auto_sizer(self, mode: str, force: bool = False):
-        total_w = self.text_paned.winfo_width()
-        if total_w <= 100:
-            return
-        if not force and not self.auto_sizer_var.get():
-            target_x = int(total_w * self.DEFAULT_TEXT_PANED_RATIO)
-        elif mode == "before":
-            target_x = int(total_w * 0.65)
-        elif mode == "after":
-            target_x = int(total_w * 0.35)
-        else:
-            target_x = int(total_w * self.DEFAULT_TEXT_PANED_RATIO)
-        try:
-            self.text_paned.sash_place(0, target_x, 0)
-        except tk.TclError:
-            pass
+    def _on_tree_select_all_key(self, _event):
+        self.ctx_select_all()
+        return "break"
+
+    def _on_tree_invert_selection_key(self, _event):
+        self.ctx_invert_selection()
+        return "break"
+
+    def _on_tree_check_all_key(self, _event):
+        self.ctx_check_all()
+        return "break"
+
+    def _on_tree_invert_checked_key(self, _event):
+        self.ctx_invert_checked()
+        return "break"
 
     def _on_tree_right_click(self, event):
         region = self.tree.identify("region", event.x, event.y)
@@ -6473,14 +7000,29 @@ class MultiTextReplacerApp:
             self._toggle_check(item_id, True)
 
     def ctx_delete_checked(self):
-        for item_id in list(self.tree.get_children()):
-            if self.item_data[item_id]["checked"]:
-                if self.last_anchor_item == item_id:
-                    self.last_anchor_item = None
-                del self.item_data[item_id]
-                self.tree.delete(item_id)
+        checked_ids = [
+            item_id
+            for item_id in self.tree.get_children()
+            if self.item_data.get(item_id, {}).get("checked")
+        ]
+        if not checked_ids:
+            return
+        if not ModernDialog.ask_yes_no(
+            self.root,
+            "チェック済み項目の除外確認",
+            f"チェックが入っている {len(checked_ids)} 件の行を一覧から除外しますか？",
+            confirm_text="除外する",
+            cancel_text="キャンセル",
+        ):
+            return
+        for item_id in checked_ids:
+            if self.last_anchor_item == item_id:
+                self.last_anchor_item = None
+            self.item_data.pop(item_id, None)
+            self.tree.delete(item_id)
         self._refresh_row_stripes()
         self._update_count_status()
+        self._safe_ui_after(10, self._refresh_tree_scrollbars)
 
     def ctx_invert_checked(self):
         for item_id in self.tree.get_children():
@@ -6490,14 +7032,27 @@ class MultiTextReplacerApp:
         self.tree.selection_set(self.tree.get_children())
 
     def ctx_delete_selected(self):
-        for item_id in self.tree.selection():
+        selected_ids = [
+            item_id for item_id in self.tree.selection() if item_id in self.item_data
+        ]
+        if not selected_ids:
+            return
+        if not ModernDialog.ask_yes_no(
+            self.root,
+            "選択項目の除外確認",
+            f"選択中の {len(selected_ids)} 件の行を一覧から除外しますか？",
+            confirm_text="除外する",
+            cancel_text="キャンセル",
+        ):
+            return
+        for item_id in selected_ids:
             if self.last_anchor_item == item_id:
                 self.last_anchor_item = None
-            if item_id in self.item_data:
-                del self.item_data[item_id]
+            self.item_data.pop(item_id, None)
             self.tree.delete(item_id)
         self._refresh_row_stripes()
         self._update_count_status()
+        self._safe_ui_after(10, self._refresh_tree_scrollbars)
 
     def ctx_invert_selection(self):
         all_items = set(self.tree.get_children())
@@ -7216,9 +7771,8 @@ class MultiTextReplacerApp:
             json_meta_path = os.path.join(dest_root, "backup_manifest.json")
 
             now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            # Version: 1.1.0.0  # 2桁目(マイナー)を+1：アプリ本体バージョンと合わせた機能更新反映のため (2026-12-04)
             manifest = {
-                "version": "1.1.0.0",
+                "version": "1.2.0.0",
                 "folder_name": run_folder_name,
                 "created_at": now_str,
                 "memo": memo.strip(),
@@ -7992,7 +8546,7 @@ class MultiTextReplacerApp:
 
         tk.Label(
             frame,
-            text="初心者サポート",
+            text="ビギナーサポート(初心者向けの表示)",
             bg=self.BG_CARD,
             fg=self.TEXT_MAIN,
             font=("Meiryo UI", 9, "bold"),
@@ -8000,7 +8554,7 @@ class MultiTextReplacerApp:
 
         ModernCheckbutton(
             frame,
-            text="初心者モードを有効にする（ヘルプバッジを表示）",
+            text="ビギナーモードを有効にする（ヘルプバッジを表示）",
             variable=dlg_beginner_var,
             bg_outer=self.BG_CARD,
             font=font_norm,
@@ -8806,15 +9360,15 @@ class MultiTextReplacerApp:
             "（プレビュー自動表示がONの場合は先に差分画面が開きます）\n\n"
             "【レクチャーモード】\n"
             "・初回起動時に案内が表示され、いつでも『ヘルプ』→『レクチャーモード』から\n"
-            "  安全な練習用フォルダで検索〜置換の流れをステップごとに体験できます。\n\n"
+            "  プリセット・検索・プレビュー・一括置換・バックアップ復元の流れを体験できます（終了時に画面もクリアされます）。\n\n"
             "【ドラッグ＆ドロップ（D&D）】\n"
             "・対象フォルダ欄や一覧にフォルダ／ファイルをドロップすると、フォルダ指定や一覧追加ができます。\n"
             "・検索／置換テキスト欄にファイルをドロップすると、中身を読み込めます。\n\n"
             "【バックアップ・復元】\n"
             "・既定でバックアップが有効になっており、相対パスを維持して「バックアップフォルダ」に保存されます。\n"
             "・「ツール」→「バックアップから復元...」から世代やファイル単位で復元できます。\n\n"
-            "【初心者サポート】\n"
-            "・初心者モードON時は各項目横に「ヘルプバッジ」が表示され、\n"
+            "【ビギナーサポート(初心者向けの表示)】\n"
+            "・ビギナーモードON時は各項目横に「ヘルプバッジ」が表示され、\n"
             "  クリックすると各項目の解説が開きます。\n\n"
             "【表示のカスタマイズ】\n"
             "・シンタックスハイライト：主要プログラム10言語のコード色分けを行えます。\n"
@@ -8823,7 +9377,10 @@ class MultiTextReplacerApp:
             "・絵文字・特殊文字のグラフィカル強調表示のON/OFFができます。\n"
             "  ※ 絵文字の直接入力はIMEの仕様上うまくいかないため、コピー＆ペースト（コピペ）で\n"
             "     入力してください。\n\n"
-            "【一覧の複数行操作】\n"
+            "【一覧のキーボード＆複数行操作】\n"
+            "・Delete キー：選択中の行をリストから除外（確認あり）\n"
+            "・Ctrl + A / Ctrl + I：全行選択 / 選択状態の反転\n"
+            "・Ctrl + Shift + A / Ctrl + Shift + I：全チェック / チェック状態の反転\n"
             "・Shift + クリック：範囲内のチェックを一括切替\n"
             "・Ctrl + クリック：複数行を選択\n"
             "・Space キー：選択中すべての行のチェックを一括切替"
@@ -8832,10 +9389,10 @@ class MultiTextReplacerApp:
 
     def show_about_dialog(self):
         current_year = datetime.datetime.now().year
-        # Version: 1.1.0.0  # 2桁目(マイナー)を+1：機能追加・改善を反映した現行リリース表記へ更新するため (2026-12-04)
+        # Version: 1.2.0.0  # 2桁目(マイナー)を+1：謝辞表記と表示幅更新反映のため (2026-12-05)
         about_text = (
             "MultiTextReplacer - 複数行テキスト一括置換ツール\n"
-            "バージョン: 1.1.0.0\n"
+            "バージョン: 1.2.0.0\n"
             "（Unicode / 特殊文字対応・複数行一括置換ユーティリティ）\n\n"
             "【開発ステータス】\n"
             "  継続開発中（Active Development）\n"
@@ -8848,18 +9405,21 @@ class MultiTextReplacerApp:
             "作者名 : しくいち\n"
             "連絡先 : software@491mhz.net\n\n"
             "リポジトリ : https://github.com/shikuichi/MultiTextReplacer\n\n"
-            "本ソフトウェアは GNU General Public License v3 (GNUv3) に基づき\n"
-            "頒布しています。各自での改変・バグ修正・再配布は自由に行えます。\n\n"
+            "本ソフトウェアは GNU General Public License v3 (GNUv3) に基づき配布しています。\n"
+            "各自での改変・バグ修正・再配布は自由に行えます。\n\n"
             "------------------------------------------------------------\n"
             "【謝辞 / Special Thanks】\n"
-            "本ソフトの操作体系およびワークフロー設計は、\n"
+            "本ソフトの操作体系およびワークフロー設計にあたっては、\n"
             "株式会社ドリームハイブ様制作の「GrepReplace」の\n"
-            "優れた使い心地に深く感銘を受け、参考にさせていただきました。\n"
-            "素晴らしいツールの開発・公開に心より感謝申し上げます。\n\n"
+            "優れた使い心地に深く感銘を受け、参考にさせていただきました。\n\n"
+            "また、本アプリの公開・配布につきましては、\n"
+            "作者様へ事前にご相談のうえ、温かいご快諾と許諾をいただいております。\n"
+            "素晴らしいツールの開発・公開ならびに多大なるご厚意に、\n"
+            "心より深く感謝申し上げます。\n\n"
             "※本ソフトは独自に新規開発された別プログラムであり、\n"
             " 株式会社ドリームハイブ様の公式製品ではありません。"
         )
-        ModernDialog.show_info(self.root, "このアプリについて", about_text)
+        ModernDialog.show_info(self.root, "このアプリについて", about_text, wraplength=620)
 
     def on_exit(self):
         if self.is_running:
@@ -8920,6 +9480,7 @@ class MultiTextReplacerApp:
         popup = ModernPopupMenu(self.root, items=items, min_width=235, bg_outer=self.BG_APP)
         serial = getattr(event, "serial", None)
         popup.show_at(event.x_root, event.y_root, event_serial=serial)
+        return "break"
 
     def _load_text_from_file(self, widget: tk.Text):
         filepath = filedialog.askopenfilename(
@@ -8937,14 +9498,6 @@ class MultiTextReplacerApp:
             ModernDialog.show_error(
                 self.root, "エラー", "ファイルの文字コードを判別できませんでした。"
             )
-
-    def clear_file_list(self):
-        self.tree.delete(*self.tree.get_children())
-        self.item_data.clear()
-        self.last_anchor_item = None
-        if hasattr(self, "tree_title_var"):
-            self.tree_title_var.set("抽出ファイル一覧")
-        self._update_count_status()
 
     def clear_file_list(self):
         self.tree.delete(*self.tree.get_children())
