@@ -10,6 +10,7 @@
 - **ライセンス**: GNU General Public License v3 (GPLv3)
 - **対応環境**: Windows 10 / Windows 11 (64-bit) / Python 3.10 以上
 - **依存関係**: **Python 標準ライブラリのみ**（外部サードパーティ製パッケージへの依存を追加しないこと）
+- **ランタイムと配布要件**: 配布用 `.exe` の実行環境では「Microsoft Visual C++ v14 再頒布可能パッケージ（x64）」が必要になる場合がある。  Nuitka ビルド時の `Cannot find Windows Runtime DLLs` 警告は開発機環境では問題になりにくいが、配布先環境で起動時エラーが出る場合は同パッケージの案内・導入を行うこと。`--include-data-files` によるシステム DLL の手動同梱はパス衝突等のリスクがあるため行わないこと。
 
 ## 主要ファイル構成
 
