@@ -455,7 +455,11 @@ python MultiTextReplacer.py
 
 ### 5.2 実行ファイルの作成
 
-Nuitka や PyInstaller を利用して単一の実行ファイル（`.exe`）を作成できます。Windows のドラッグ＆ドロップは標準ライブラリの `ctypes`（`WM_DROPFILES`）で実装しているため、`tkinterdnd2` の同梱オプションは不要です。
+Nuitka や PyInstaller を利用して単一の実行ファイル（`.exe`）を作成できます。  
+Windows のドラッグ＆ドロップは標準ライブラリの `ctypes`（`WM_DROPFILES`）で実装しているため、`tkinterdnd2` の同梱オプションは不要です。
+
+- **実行ファイル（.exe）をご利用の場合：** 対応OSは Windows 10 / Windows 11（64bit）です。  
+起動時に `VCRUNTIME140.dll` などのランタイム不足に関するエラーが出る場合は、Microsoft 公式の「Microsoft Visual C++ v14 再頒布可能パッケージ（x64）」をインストールしてください。
 
 * **PyInstaller の場合:**
 
