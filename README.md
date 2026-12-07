@@ -12,6 +12,7 @@
 
 - **実行ファイル（.exe）**
   - Windows 10 / Windows 11（64bit）
+  - 起動時に `VCRUNTIME140.dll` などのランタイム不足に関するエラーが表示される場合は、Microsoft 公式の「Microsoft Visual C++ v14 再頒布可能パッケージ（x64）」をインストールしてください。
 - **ソースコード実行**
   - Python 3.10 以上（Windows 10 / Windows 11 64bit 推奨）
   - 標準ライブラリのみで動作するため、追加パッケージのインストールは不要です。
