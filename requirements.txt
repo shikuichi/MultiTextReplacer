@@ -4,6 +4,9 @@
 #
 # 動作環境: Python 3.10 以上（Windows 10 / Windows 11 64bit 推奨）
 # 実行ファイル（.exe）対応OS: Windows 10 / Windows 11（64bit）
+# 実行ファイル（.exe）利用時のランタイム:
+#   起動時に VCRUNTIME140.dll 等のエラーが出る場合は、Microsoft 公式の
+#   「Microsoft Visual C++ v14 再頒布可能パッケージ（x64）」が必要です。
 #
 # 本アプリケーションは Python 標準ライブラリのみを使用します（追加パッケージ不要）。
 
