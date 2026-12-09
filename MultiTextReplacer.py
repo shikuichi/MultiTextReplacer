@@ -30,6 +30,7 @@ import sys
 import tempfile
 import threading
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import filedialog, ttk
 
 # File timestamp restoration attributes
@@ -1633,7 +1634,7 @@ class ModernPopupMenu(tk.Toplevel):
         master: tk.Misc,
         items: list[dict],
         on_close=None,
-        min_width: int = 200,
+        min_width: int = 260,
         bg_outer: str = "#f3f5f9",
         bg_card: str = "#ffffff",
         hover_bg: str = "#eff6ff",
@@ -1666,13 +1667,42 @@ class ModernPopupMenu(tk.Toplevel):
         self.child_submenu: ModernPopupMenu | None = None
         self._sub_after_id: str | None = None
 
-        max_chars = 10
+        font_label = tkfont.Font(family="Meiryo UI", size=9, weight="normal")
+        font_label_bold = tkfont.Font(family="Meiryo UI", size=9, weight="bold")
+        font_accel = tkfont.Font(family="Consolas", size=8, weight="bold")
+
+        # 実際のフォント幅を実測し、余裕のあるメニュー幅を算出
+        max_row_w = 0
         for it in items:
-            if it.get("type") != "separator":
-                lbl = it.get("label", "")
-                acc = it.get("accelerator", "")
-                max_chars = max(max_chars, len(lbl) * 2 + len(acc) + 6)
-        menu_w = max(min_width, min(420, max_chars * 8 + 34))
+            if it.get("type") == "separator":
+                continue
+            lbl = str(it.get("label", ""))
+            acc = MultiTextReplacerApp._normalize_shortcut_label(
+                str(it.get("accelerator", ""))
+            )
+            has_check_slot = (
+                bool(it.get("selected", False))
+                or it.get("type") == "checkbutton"
+                or it.get("variable") is not None
+            )
+            has_sub = it.get("submenu") is not None
+
+            left_x = 26 if has_check_slot else 12
+            f_lbl = font_label_bold if bool(it.get("selected", False)) else font_label
+            lbl_w = int(math.ceil(f_lbl.measure(lbl) * 1.12))
+            accel_w = int(math.ceil(font_accel.measure(acc) * 1.15)) if acc else 0
+            sub_w = int(math.ceil(font_label.measure("▸") * 1.15)) if has_sub else 0
+            right_reserve = max(accel_w, sub_w)
+
+            gap_w = 32 if (right_reserve > 0 and lbl_w > 0) else 14
+            row_needed_w = left_x + lbl_w + gap_w + right_reserve + 20
+            if row_needed_w > max_row_w:
+                max_row_w = row_needed_w
+
+        row_inner_w = max(min_width - 28, max_row_w)
+        # RoundedCard の角丸インセット(radius=10)と body のパディング(padx=6*2, border=2)を考慮
+        card_inset_total = 22
+        menu_w = row_inner_w + card_inset_total
 
         self.card = RoundedCard(
             self,
@@ -1688,7 +1718,7 @@ class ModernPopupMenu(tk.Toplevel):
         body = tk.Frame(self.card.inner, bg=bg_card, padx=5, pady=5)
         body.pack(fill=tk.BOTH, expand=True)
 
-        total_h = 16
+        total_h = 22
         for it in items:
             itype = it.get("type", "command")
             if itype == "separator":
@@ -1704,24 +1734,25 @@ class ModernPopupMenu(tk.Toplevel):
             row_h = 29
             row_canvas = tk.Canvas(
                 body,
-                width=menu_w - 16,
+                width=row_inner_w,
                 height=row_h,
                 bg=bg_card,
                 highlightthickness=0,
                 bd=0,
                 cursor="arrow" if it.get("disabled") else "hand2",
             )
-            row_canvas.pack(fill=tk.X, pady=1)
+            row_canvas.pack(fill=tk.X, expand=True, pady=1)
             total_h += row_h + 2
 
-            self._setup_menu_row(row_canvas, it, menu_w - 16, row_h)
+            self._setup_menu_row(row_canvas, it, row_inner_w, row_h)
 
-        self.card.configure(height=total_h)
+        self.card.configure(width=menu_w, height=total_h)
         self.geometry(f"{menu_w}x{total_h}")
+        self.update_idletasks()
 
     def _setup_menu_row(self, canvas: tk.Canvas, item: dict, w: int, h: int):
-        label = item.get("label", "")
-        accel = item.get("accelerator", "")
+        label = str(item.get("label", ""))
+        accel = MultiTextReplacerApp._normalize_shortcut_label(str(item.get("accelerator", "")))
         itype = item.get("type", "command")
         disabled = bool(item.get("disabled", False))
         selected_mark = bool(item.get("selected", False))
@@ -1731,11 +1762,12 @@ class ModernPopupMenu(tk.Toplevel):
 
         def render(hovered: bool):
             canvas.delete("all")
+            cur_w = max(w, canvas.winfo_width())
             active_hover = hovered and not disabled
             if active_hover:
                 draw_smooth_rounded_box(
                     canvas,
-                    width=w,
+                    width=cur_w,
                     height=h,
                     radius=7,
                     bg_outer=self.bg_card,
@@ -1783,7 +1815,7 @@ class ModernPopupMenu(tk.Toplevel):
 
             if submenu_items is not None:
                 canvas.create_text(
-                    w - 10,
+                    cur_w - 14,
                     h / 2.0,
                     text="▸",
                     anchor="e",
@@ -1792,12 +1824,12 @@ class ModernPopupMenu(tk.Toplevel):
                 )
             elif accel:
                 canvas.create_text(
-                    w - 10,
+                    cur_w - 14,
                     h / 2.0,
                     text=accel,
                     anchor="e",
                     fill=acc_fg,
-                    font=("Consolas", 8),
+                    font=("Consolas", 8, "bold"),
                 )
 
         render(False)
@@ -4584,6 +4616,37 @@ class MultiTextReplacerApp:
         except tk.TclError:
             pass
 
+    @staticmethod
+    def _normalize_shortcut_label(accel: str) -> str:
+        """ショートカット表記を大文字ベース（Ctrl / Alt / Shift / 英字大文字）へ統一"""
+        if not accel:
+            return ""
+        parts = [p.strip() for p in accel.split("+") if p.strip()]
+        special_map = {
+            "ctrl": "Ctrl",
+            "control": "Ctrl",
+            "alt": "Alt",
+            "shift": "Shift",
+            "esc": "Esc",
+            "escape": "Esc",
+            "space": "Space",
+            "del": "Delete",
+            "delete": "Delete",
+            "enter": "Enter",
+            "return": "Enter",
+            "tab": "Tab",
+        }
+        normalized_parts: list[str] = []
+        for p in parts:
+            low = p.lower()
+            if low in special_map:
+                normalized_parts.append(special_map[low])
+            elif len(p) == 1 and p.isalpha():
+                normalized_parts.append(p.upper())
+            else:
+                normalized_parts.append(p)
+        return "+".join(normalized_parts)
+
     def _build_menubar(self):
         menus = [
             (
@@ -4638,7 +4701,7 @@ class MultiTextReplacerApp:
                     {"label": "選択中の行をリストから除外", "accelerator": "Delete", "command": self.ctx_delete_selected},
                     {"label": "行の選択状態を反転", "accelerator": "Ctrl+I", "command": self.ctx_invert_selection},
                     {"type": "separator"},
-                    {"label": "選択中の行にチェックを入れる", "command": self.ctx_check_selected},
+                    {"label": "選択中の行にチェックを入れる", "accelerator": "Ctrl+Enter", "command": self.ctx_check_selected},
                     {"label": "選択中の行のチェックを外す", "command": self.ctx_uncheck_selected},
                     {"label": "選択中の行のチェックを反転", "accelerator": "Space", "command": self.ctx_invert_selected_check},
                 ],
