@@ -14,7 +14,7 @@
 
 ## 主要ファイル構成
 
-- `MultiTextReplacer.py`: アプリケーション本体（UI描画・検索/置換ワーカー・設定保存・バックアップ・レクチャーモードを内包）
+- `MultiTextReplacer.py`: アプリケーション本体（UI描画・検索/置換ワーカー・正規表現エンジン・設定保存・バックアップ・レクチャーモードを内包）
 - `USAGE.md`: ユーザー向け操作ガイド・補足説明
 - `README.md`: リポジトリ概要
 - `examples/syntax_specs.example.json`: 外部シンタックスハイライト定義のサンプルJSON
@@ -40,11 +40,15 @@
 - テンポラリディレクトリ（`TEMP` / `TMP` / `tempfile.gettempdir()`）配下のパスは設定や履歴に永続化しない（`is_temp_path` で除外）。
 - JSON読み込み破損時は `.corrupt_<timestamp>` に退避し、既存データの自動上書きを停止する。
 
-### 3. バックアップとレクチャーモードの安全性
+### 3. 正規表現検索・置換エンジン（v1.3.0.0〜）
+- `compile_search_regex` / `count_and_replace_text` / `_unescape_replacement_text` により、オン/オフ切替、適用モード（`search_only` / `replace_only` / `both`）、フラグ指定（`MULTILINE` / `DOTALL` / `IGNORECASE`）、構文・展開エラー検出を提供する。
+- 設定キーは `regex_enabled` / `regex_mode` / `regex_multiline` / `regex_dotall` / `regex_ignorecase` で永続化する。
+
+### 4. バックアップとレクチャーモードの安全性
 - 置換実行前のバックアップは `mtr_bk_*` フォルダ配下に相対パスを維持して保存し、`backup_info.txt` と `backup_manifest.json` を生成する。
 - レクチャーモード（全7ステップ）は一時フォルダ（`tempfile.mkdtemp(prefix="mtr_demo_")`）を使用し、終了時・ウィンドウクローズ時に画面入力・一時フォルダ・練習用バックアップ・練習用プリセットを完全に削除する。
 
-### 4. スレッド・UI安全性
+### 5. スレッド・UI安全性
 - ファイル検索・一括置換の重い処理は `threading.Thread(..., daemon=True)` と `self.stop_event` で非同期実行し、UI更新は `self._safe_ui_after()` 経由でメインスレッドに委譲する。
 
 ## コーディング・更新ルール（厳守事項）
