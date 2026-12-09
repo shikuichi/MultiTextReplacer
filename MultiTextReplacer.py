@@ -1,12 +1,13 @@
 # Application: MultiTextReplacer - 複数行テキスト一括置換
-# Version: 1.2.0.0
-# 2桁目(マイナー)を+1：Deleteキー対応・一覧操作確認・レクチャーモード拡充＆終了時クリア機能追加のため (2026-12-05)
+# Version: 1.3.0.0
+# 正規表現検索・置換機能（オン/オフ・適用モード・フラグ指定・安全制御）追加 (2026-12-10)
 # Copyright (c) 2016-2026 しくいちの散歩道
 # License: GNU General Public License v3 (GNUv3)
 # Repository: https://github.com/shikuichi/MultiTextReplacer
 # Status: Active Development (Continued)
 
-DEVELOPMENT_STATUS = "active"  # 継続開発中（現状渡し・各自改変可）
+APP_VERSION = "1.3.0.0"
+DEVELOPMENT_STATUS = "active"  # 継続開発中
 
 import queue
 import copy
@@ -100,6 +101,199 @@ def convert_dependent_chars_to_entities(text: str, targets: list[str] | None = N
         return text
     return "".join(f"&#{ord(ch)};" if ch in target_set else ch for ch in text)
 
+REGEX_MODE_SEARCH_ONLY = "search_only"
+REGEX_MODE_REPLACE_ONLY = "replace_only"
+REGEX_MODE_BOTH = "both"
+REGEX_MODE_OPTIONS = [
+    "検索のみ（正規表現検索 → 通常置換）",
+    "置換後のみ（通常検索 → 正規表現置換）",
+    "両方（正規表現検索 → 正規表現置換）",
+]
+
+def regex_mode_to_key(label: str | None) -> str:
+    """表示ラベルまたはモード文字列を内部キー（search_only / replace_only / both）へ正規化"""
+    val = (label or "").strip()
+    if val in (REGEX_MODE_SEARCH_ONLY, REGEX_MODE_REPLACE_ONLY, REGEX_MODE_BOTH):
+        return val
+    if val.startswith("置換後のみ"):
+        return REGEX_MODE_REPLACE_ONLY
+    if val.startswith("両方"):
+        return REGEX_MODE_BOTH
+    return REGEX_MODE_SEARCH_ONLY
+
+
+def regex_key_to_label(key: str | None) -> str:
+    """内部正規表現モードキーを UI 表示用の選択肢ラベルへ変換"""
+    k = regex_mode_to_key(key)
+    if k == REGEX_MODE_REPLACE_ONLY:
+        return REGEX_MODE_OPTIONS[1]
+    if k == REGEX_MODE_BOTH:
+        return REGEX_MODE_OPTIONS[2]
+    return REGEX_MODE_OPTIONS[0]
+
+
+def build_regex_flags(multiline: bool = True, dotall: bool = False, ignorecase: bool = False) -> int:
+    """指定された真偽値オプションから re モジュールのフラグビットマスクを構築"""
+    flags = 0
+    if multiline:
+        flags |= re.MULTILINE
+    if dotall:
+        flags |= re.DOTALL
+    if ignorecase:
+        flags |= re.IGNORECASE
+    return flags
+
+
+def compile_search_regex(
+    search_str: str,
+    multiline: bool = True,
+    dotall: bool = False,
+    ignorecase: bool = False,
+) -> tuple[re.Pattern | None, str | None]:
+    """検索パターンをコンパイルし、(コンパイル済みPattern, エラーメッセージ) を返す"""
+    if search_str == "":
+        return None, "検索パターンが空です。"
+    try:
+        compiled = re.compile(
+            search_str,
+            flags=build_regex_flags(multiline=multiline, dotall=dotall, ignorecase=ignorecase),
+        )
+        return compiled, None
+    except re.error as exc:
+        return None, f"正規表現の構文エラー: {exc}"
+
+def _unescape_replacement_text(text: str) -> str:
+    """置換文字列内のエスケープ（\\n, \\t, \\\\, \\xHH, \\uHHHH など）を実文字へ展開し、後方参照（\\1, \\g<name>）は保持"""
+    if not text or "\\" not in text:
+        return text
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    escape_map = {
+        "n": "\n", "r": "\r", "t": "\t", "a": "\a", "b": "\b", "f": "\f", "v": "\v",
+    }
+    while i < n:
+        ch = text[i]
+        if ch != "\\" or i + 1 >= n:
+            out.append(ch)
+            i += 1
+            continue
+        nxt = text[i + 1]
+        if nxt in escape_map:
+            out.append(escape_map[nxt])
+            i += 2
+        elif nxt == "\\":
+            # リテラルのバックスラッシュ1文字へ展開
+            out.append("\\")
+            i += 2
+        elif nxt in ("1", "2", "3", "4", "5", "6", "7", "8", "9"):
+            # グループ後方参照は re.sub 側で解決させるためそのまま残す
+            out.append("\\" + nxt)
+            i += 2
+        elif nxt == "g" and i + 2 < n and text[i + 2] == "<":
+            close_idx = text.find(">", i + 3)
+            if close_idx != -1:
+                out.append(text[i : close_idx + 1])
+                i = close_idx + 1
+            else:
+                out.append("\\" + nxt)
+                i += 2
+        elif nxt == "x" and i + 3 < n:
+            try:
+                out.append(chr(int(text[i + 2 : i + 4], 16)))
+                i += 4
+            except ValueError:
+                out.append("\\" + nxt)
+                i += 2
+        elif nxt == "u" and i + 5 < n:
+            try:
+                out.append(chr(int(text[i + 2 : i + 6], 16)))
+                i += 6
+            except ValueError:
+                out.append("\\" + nxt)
+                i += 2
+        else:
+            out.append("\\" + nxt)
+            i += 2
+    return "".join(out)
+
+_BACKREF_TOKEN_PATTERN = re.compile(r"\\(?:[1-9]|g<[^>]+>)")
+
+
+def _prepare_regex_sub_template(unescaped_repl: str) -> str:
+    """展開済み置換文字列から後方参照トークンのみを保護し、リテラルのバックスラッシュを re.sub 用にエスケープ"""
+    parts: list[str] = []
+    last = 0
+    for m in _BACKREF_TOKEN_PATTERN.finditer(unescaped_repl):
+        parts.append(unescaped_repl[last : m.start()].replace("\\", "\\\\"))
+        parts.append(m.group(0))
+        last = m.end()
+    parts.append(unescaped_repl[last:].replace("\\", "\\\\"))
+    return "".join(parts)
+
+def count_and_replace_text(
+    norm_content: str,
+    search_str: str,
+    replace_str: str,
+    regex_enabled: bool = False,
+    regex_mode: str = REGEX_MODE_BOTH,
+    regex_multiline: bool = True,
+    regex_dotall: bool = False,
+    regex_ignorecase: bool = False,
+    compiled_pattern: re.Pattern | None = None,
+) -> tuple[int, str, str | None]:
+    """LF正規化済みテキストに対して一致件数の集計と置換を実行し、(件数, 置換後文字列, エラー) を返す"""
+    norm_search = search_str.replace("\r\n", "\n").replace("\r", "\n")
+    norm_replace = replace_str.replace("\r\n", "\n").replace("\r", "\n")
+    mode_key = regex_mode_to_key(regex_mode)
+
+    use_search_regex = bool(regex_enabled and mode_key in (REGEX_MODE_SEARCH_ONLY, REGEX_MODE_BOTH))
+    use_replace_regex = bool(regex_enabled and mode_key in (REGEX_MODE_REPLACE_ONLY, REGEX_MODE_BOTH))
+
+    if use_search_regex:
+        pat = compiled_pattern
+        if pat is None:
+            pat, err = compile_search_regex(
+                norm_search,
+                multiline=regex_multiline,
+                dotall=regex_dotall,
+                ignorecase=regex_ignorecase,
+            )
+            if err or pat is None:
+                return 0, norm_content, err or "正規表現コンパイルエラー"
+        matches = list(pat.finditer(norm_content))
+        match_count = len(matches)
+        if match_count <= 0:
+            return 0, norm_content, None
+
+        if use_replace_regex:
+            expanded_repl = _prepare_regex_sub_template(
+                _unescape_replacement_text(norm_replace)
+            )
+            try:
+                replaced_text = pat.sub(expanded_repl, norm_content)
+            except re.error as exc:
+                return match_count, norm_content, f"置換パターンの展開エラー: {exc}"
+        else:
+            # 置換後を通常文字列として扱う場合はバックスラッシュをエスケープしてリテラル化
+            literal_repl = norm_replace.replace("\\", "\\\\")
+            replaced_text = pat.sub(literal_repl, norm_content)
+        return match_count, replaced_text, None
+
+    if not norm_search:
+        return 0, norm_content, None
+
+    match_count = norm_content.count(norm_search)
+    if match_count <= 0:
+        return 0, norm_content, None
+
+    if use_replace_regex:
+        expanded_only = _unescape_replacement_text(norm_replace)
+        replaced_text = norm_content.replace(norm_search, expanded_only)
+    else:
+        replaced_text = norm_content.replace(norm_search, norm_replace)
+
+    return match_count, replaced_text, None
 
 # Built-in syntax highlight definitions for 10 major languages
 CUSTOM_SYNTAX_SPECS: dict[str, dict] = {
@@ -2377,6 +2571,11 @@ class MultiTextReplacerApp:
     DEFAULT_SPECIAL_GLYPH_ENABLED = "1"
     DEFAULT_ENTITY_CONVERT_ENABLED = "0"
     DEFAULT_EDITOR_FONT_SIZE = 10
+    DEFAULT_REGEX_ENABLED = "0"
+    DEFAULT_REGEX_MODE = REGEX_MODE_BOTH
+    DEFAULT_REGEX_MULTILINE = "1"
+    DEFAULT_REGEX_DOTALL = "0"
+    DEFAULT_REGEX_IGNORECASE = "0"
     DEFAULT_STORAGE_FORMAT = "db"
     DEFAULT_CUSTOM_STORAGE_PATH = ""
     DEFAULT_FILTER = "*.html;*.htm;*.css;*.js;*.ts;*.json"
@@ -2515,6 +2714,11 @@ class MultiTextReplacerApp:
         self.special_glyph_enabled = True
         self.entity_convert_enabled = False
         self.editor_font_size = self.DEFAULT_EDITOR_FONT_SIZE
+        self.regex_enabled = self.DEFAULT_REGEX_ENABLED == "1"
+        self.regex_mode = self.DEFAULT_REGEX_MODE
+        self.regex_multiline = self.DEFAULT_REGEX_MULTILINE == "1"
+        self.regex_dotall = self.DEFAULT_REGEX_DOTALL == "1"
+        self.regex_ignorecase = self.DEFAULT_REGEX_IGNORECASE == "1"
         self.preview_before_replace = True
         self.confirm_search = True
         self.confirm_replace = True
@@ -2559,6 +2763,40 @@ class MultiTextReplacerApp:
         )
         if self.is_first_run and not self.demo_completed_once:
             self._safe_ui_after(650, self._prompt_startup_demo)
+
+    def _get_regex_mode_summary(self) -> str:
+        if not self.regex_enabled:
+            return "正規表現: オフ"
+        mode_key = regex_mode_to_key(self.regex_mode)
+        m_lbl = (
+            "検索のみ" if mode_key == REGEX_MODE_SEARCH_ONLY
+            else "置換後のみ" if mode_key == REGEX_MODE_REPLACE_ONLY
+            else "両方"
+        )
+        flags = []
+        if self.regex_multiline:
+            flags.append("MULTILINE")
+        if self.regex_dotall:
+            flags.append("DOTALL")
+        if self.regex_ignorecase:
+            flags.append("IGNORECASE")
+        f_txt = f" [{', '.join(flags)}]" if flags else ""
+        return f"正規表現: オン（{m_lbl}{f_txt}）"
+
+    def _prepare_search_matcher(self, search_str: str) -> tuple[re.Pattern | None, str | None]:
+        mode_key = regex_mode_to_key(self.regex_mode)
+        use_search_regex = bool(
+            self.regex_enabled and mode_key in (REGEX_MODE_SEARCH_ONLY, REGEX_MODE_BOTH)
+        )
+        if not use_search_regex:
+            return None, None
+        norm_search = search_str.replace("\r\n", "\n").replace("\r", "\n")
+        return compile_search_regex(
+            norm_search,
+            multiline=self.regex_multiline,
+            dotall=self.regex_dotall,
+            ignorecase=self.regex_ignorecase,
+        )
 
     def _is_ui_alive(self) -> bool:
         try:
@@ -3210,6 +3448,22 @@ class MultiTextReplacerApp:
             self._get_setting("demo_completed_once", self.DEFAULT_DEMO_COMPLETED_ONCE) == "1"
         )
 
+        self.regex_enabled = (
+            self._get_setting("regex_enabled", self.DEFAULT_REGEX_ENABLED) == "1"
+        )
+        self.regex_mode = regex_mode_to_key(
+            self._get_setting("regex_mode", self.DEFAULT_REGEX_MODE)
+        )
+        self.regex_multiline = (
+            self._get_setting("regex_multiline", self.DEFAULT_REGEX_MULTILINE) == "1"
+        )
+        self.regex_dotall = (
+            self._get_setting("regex_dotall", self.DEFAULT_REGEX_DOTALL) == "1"
+        )
+        self.regex_ignorecase = (
+            self._get_setting("regex_ignorecase", self.DEFAULT_REGEX_IGNORECASE) == "1"
+        )
+
         raw_syn_ext = self._get_setting(
             "syntax_ext_file_path", self.DEFAULT_SYNTAX_EXT_PATH
         )
@@ -3833,6 +4087,11 @@ class MultiTextReplacerApp:
             "backup_max_gens": str(self.backup_max_gens),
             "beginner_mode_enabled": "1" if self.beginner_mode else "0",
             "demo_completed_once": "1" if self.demo_completed_once else "0",
+            "regex_enabled": "1" if self.regex_enabled else "0",
+            "regex_mode": regex_mode_to_key(self.regex_mode),
+            "regex_multiline": "1" if self.regex_multiline else "0",
+            "regex_dotall": "1" if self.regex_dotall else "0",
+            "regex_ignorecase": "1" if self.regex_ignorecase else "0",
             "syntax_highlight_enabled": "1" if self.syntax_highlight_enabled else "0",
             "syntax_language": self.syntax_language,
             "syntax_ext_file_path": safe_syn_ext,
@@ -4803,6 +5062,7 @@ class MultiTextReplacerApp:
             os.makedirs(os.path.dirname(bk_dest), exist_ok=True)
             with open(fp, "r", encoding="utf-8", newline="") as rf:
                 cur_txt = rf.read()
+            # すでに置換済みの文面からデモ開始前の元テキストへ戻して保存する
             orig_txt = cur_txt.replace(replace_sample, search_sample)
             with open(bk_dest, "w", encoding="utf-8", newline="\n") as bf:
                 bf.write(orig_txt)
@@ -4816,7 +5076,7 @@ class MultiTextReplacerApp:
                 search_root=sample_dir,
                 search_str=search_sample,
                 replace_str=replace_sample,
-                backed_up_records=backed_records,
+                backed_up_records=backed_up_records,
                 stopped=False,
                 memo="レクチャーモード練習バックアップ",
                 backup_root_override=demo_bk_dir,
@@ -7354,6 +7614,11 @@ class MultiTextReplacerApp:
             ModernDialog.show_warning(self.root, "確認", "「検索するテキスト」を入力してください。")
             return
 
+        compiled_pat, reg_err = self._prepare_search_matcher(search_str)
+        if reg_err:
+            ModernDialog.show_error(self.root, "正規表現エラー", reg_err)
+            return
+
         norm_search = search_str.replace("\r\n", "\n").replace("\r", "\n")
         norm_replace = replace_str.replace("\r\n", "\n").replace("\r", "\n")
         enc_option = self.encoding_var.get()
@@ -7374,11 +7639,23 @@ class MultiTextReplacerApp:
 
             original_nl = self._detect_original_newline(content)
             norm_content = content.replace("\r\n", "\n").replace("\r", "\n")
-            cnt = norm_content.count(norm_search)
+            cnt, replaced_norm, rep_err = count_and_replace_text(
+                norm_content=norm_content,
+                search_str=norm_search,
+                replace_str=norm_replace,
+                regex_enabled=self.regex_enabled,
+                regex_mode=self.regex_mode,
+                regex_multiline=self.regex_multiline,
+                regex_dotall=self.regex_dotall,
+                regex_ignorecase=self.regex_ignorecase,
+                compiled_pattern=compiled_pat,
+            )
+            if rep_err:
+                ModernDialog.show_error(self.root, "正規表現置換エラー", rep_err)
+                return
             if cnt <= 0:
                 continue
 
-            replaced_norm = norm_content.replace(norm_search, norm_replace)
             final_content = self._apply_target_newline(replaced_norm, original_nl, nl_choice)
             if final_content == content:
                 continue
@@ -7390,38 +7667,80 @@ class MultiTextReplacerApp:
             new_lines = replaced_norm.splitlines(keepends=False)
             hit_entries: list[dict] = []
 
-            start_pos = 0
-            hit_idx = 0
-            while True:
-                pos = norm_content.find(norm_search, start_pos)
-                if pos == -1:
-                    break
-                end_pos = pos + len(norm_search)
+            mode_key = regex_mode_to_key(self.regex_mode)
+            use_search_regex = bool(
+                self.regex_enabled and mode_key in (REGEX_MODE_SEARCH_ONLY, REGEX_MODE_BOTH)
+            )
+            use_replace_regex = bool(
+                self.regex_enabled and mode_key in (REGEX_MODE_REPLACE_ONLY, REGEX_MODE_BOTH)
+            )
 
-                orig_start_line = _line_index_at(norm_content, pos)
-                orig_end_line = _line_index_at(norm_content, end_pos)
-
-                new_pos = pos + hit_idx * (len(norm_replace) - len(norm_search))
-                new_end_pos = new_pos + len(norm_replace)
-                new_start_line = _line_index_at(replaced_norm, new_pos)
-                new_end_line = _line_index_at(replaced_norm, new_end_pos)
-
-                hit_lines: list[tuple[str, str | None]] = []
-                for l_i in range(orig_start_line, min(orig_end_line + 1, len(orig_lines))):
-                    hit_lines.append((f"  L{l_i + 1:>4} - : {orig_lines[l_i]}\n", "prev_del"))
-                for l_j in range(new_start_line, min(new_end_line + 1, len(new_lines))):
-                    hit_lines.append((f"  L{l_j + 1:>4} + : {new_lines[l_j]}\n", "prev_add"))
-
-                if hit_lines:
-                    hit_entries.append(
-                        {
-                            "label": f"  [一致 #{hit_idx + 1} (L{orig_start_line + 1})]\n",
-                            "lines": hit_lines,
-                        }
+            if use_search_regex and compiled_pat is not None:
+                expanded_repl = (
+                    _prepare_regex_sub_template(
+                        _unescape_replacement_text(norm_replace)
                     )
+                    if use_replace_regex
+                    else norm_replace.replace("\\", "\\\\")
+                )
+                hit_idx = 0
+                for m in compiled_pat.finditer(norm_content):
+                    pos, end_pos = m.start(), m.end()
+                    orig_start_line = _line_index_at(norm_content, pos)
+                    orig_end_line = _line_index_at(norm_content, end_pos)
+                    try:
+                        sub_val = m.expand(expanded_repl)
+                    except re.error:
+                        sub_val = norm_replace
+                    sub_lines = sub_val.splitlines(keepends=False) if sub_val else [""]
 
-                start_pos = end_pos
-                hit_idx += 1
+                    hit_lines: list[tuple[str, str | None]] = []
+                    for l_i in range(orig_start_line, min(orig_end_line + 1, len(orig_lines))):
+                        hit_lines.append((f"  L{l_i + 1:>4} - : {orig_lines[l_i]}\n", "prev_del"))
+                    for s_i, s_line in enumerate(sub_lines):
+                        hit_lines.append((f"  L{orig_start_line + 1 + s_i:>4} + : {s_line}\n", "prev_add"))
+
+                    if hit_lines:
+                        hit_entries.append(
+                            {
+                                "label": f"  [一致 #{hit_idx + 1} (L{orig_start_line + 1})]\n",
+                                "lines": hit_lines,
+                            }
+                        )
+                    hit_idx += 1
+            else:
+                start_pos = 0
+                hit_idx = 0
+                while True:
+                    pos = norm_content.find(norm_search, start_pos)
+                    if pos == -1:
+                        break
+                    end_pos = pos + len(norm_search)
+
+                    orig_start_line = _line_index_at(norm_content, pos)
+                    orig_end_line = _line_index_at(norm_content, end_pos)
+
+                    new_pos = pos + hit_idx * (len(norm_replace) - len(norm_search))
+                    new_end_pos = new_pos + len(norm_replace)
+                    new_start_line = _line_index_at(replaced_norm, new_pos)
+                    new_end_line = _line_index_at(replaced_norm, new_end_pos)
+
+                    hit_lines = []
+                    for l_i in range(orig_start_line, min(orig_end_line + 1, len(orig_lines))):
+                        hit_lines.append((f"  L{l_i + 1:>4} - : {orig_lines[l_i]}\n", "prev_del"))
+                    for l_j in range(new_start_line, min(new_end_line + 1, len(new_lines))):
+                        hit_lines.append((f"  L{l_j + 1:>4} + : {new_lines[l_j]}\n", "prev_add"))
+
+                    if hit_lines:
+                        hit_entries.append(
+                            {
+                                "label": f"  [一致 #{hit_idx + 1} (L{orig_start_line + 1})]\n",
+                                "lines": hit_lines,
+                            }
+                        )
+
+                    start_pos = end_pos
+                    hit_idx += 1
 
             if not hit_entries:
                 matcher = difflib.SequenceMatcher(None, orig_lines, new_lines, autojunk=False)
@@ -7772,7 +8091,7 @@ class MultiTextReplacerApp:
 
             now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             manifest = {
-                "version": "1.2.0.0",
+                "version": APP_VERSION,
                 "folder_name": run_folder_name,
                 "created_at": now_str,
                 "memo": memo.strip(),
@@ -8370,6 +8689,12 @@ class MultiTextReplacerApp:
         dlg_sync_scroll_var = tk.BooleanVar(value=self.sync_text_scroll)
         dlg_zero_mode_var = tk.StringVar(value=self.zero_row_mode)
 
+        dlg_regex_enabled_var = tk.BooleanVar(value=self.regex_enabled)
+        dlg_regex_mode_var = tk.StringVar(value=regex_key_to_label(self.regex_mode))
+        dlg_regex_multiline_var = tk.BooleanVar(value=self.regex_multiline)
+        dlg_regex_dotall_var = tk.BooleanVar(value=self.regex_dotall)
+        dlg_regex_ignorecase_var = tk.BooleanVar(value=self.regex_ignorecase)
+
         lang_keys = list(self.active_syntax_specs.keys())
         dlg_syntax_enabled_var = tk.BooleanVar(value=self.syntax_highlight_enabled)
         dlg_syntax_lang_var = tk.StringVar(
@@ -8543,6 +8868,83 @@ class MultiTextReplacerApp:
                     return False
                 dlg_backup_dir_var.set(os.path.normpath(selected_bk))
             return True
+        tk.Label(
+            frame,
+            text="正規表現検索・置換設定",
+            bg=self.BG_CARD,
+            fg=self.TEXT_MAIN,
+            font=("Meiryo UI", 9, "bold"),
+        ).pack(anchor="w", pady=(0, 3))
+
+        regex_mode_row = tk.Frame(frame, bg=self.BG_CARD)
+        lbl_reg_mode = tk.Label(
+            regex_mode_row, text="適用対象:", bg=self.BG_CARD, fg=self.TEXT_SUB, font=font_note
+        )
+        regex_mode_select = ModernSelectBox(
+            regex_mode_row,
+            variable=dlg_regex_mode_var,
+            values=REGEX_MODE_OPTIONS,
+            bg_outer=self.BG_CARD,
+            bg_field=self.BG_SURFACE,
+            height=28,
+            font=font_norm,
+            enabled=dlg_regex_enabled_var.get(),
+        )
+
+        chk_reg_m = ModernCheckbutton(
+            frame,
+            text="複数行に対応 (MULTILINE)",
+            variable=dlg_regex_multiline_var,
+            bg_outer=self.BG_CARD,
+            font=font_norm,
+            enabled=dlg_regex_enabled_var.get(),
+        )
+
+        chk_reg_s = ModernCheckbutton(
+            frame,
+            text="「.」を改行にも一致させる (DOTALL)",
+            variable=dlg_regex_dotall_var,
+            bg_outer=self.BG_CARD,
+            font=font_norm,
+            enabled=dlg_regex_enabled_var.get(),
+        )
+
+        chk_reg_i = ModernCheckbutton(
+            frame,
+            text="大文字・小文字を無視する (IGNORECASE)",
+            variable=dlg_regex_ignorecase_var,
+            bg_outer=self.BG_CARD,
+            font=font_norm,
+            enabled=dlg_regex_enabled_var.get(),
+        )
+
+        def sync_regex_controls():
+            is_on = dlg_regex_enabled_var.get()
+            lbl_reg_mode.config(fg=self.TEXT_SUB if is_on else "#94a3b8")
+            regex_mode_select.set_enabled(is_on)
+            chk_reg_m.set_enabled(is_on)
+            chk_reg_s.set_enabled(is_on)
+            chk_reg_i.set_enabled(is_on)
+
+        ModernCheckbutton(
+            frame,
+            text="正規表現を有効にする",
+            variable=dlg_regex_enabled_var,
+            bg_outer=self.BG_CARD,
+            command=sync_regex_controls,
+            font=font_norm,
+        ).pack(fill=tk.X, pady=(0, 2))
+
+        regex_mode_row.pack(fill=tk.X, padx=(18, 0), pady=(1, 3))
+        lbl_reg_mode.pack(side=tk.LEFT, padx=(0, 6))
+        regex_mode_select.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        chk_reg_m.pack(fill=tk.X, padx=(18, 0), pady=(1, 1))
+        chk_reg_s.pack(fill=tk.X, padx=(18, 0), pady=(1, 1))
+        chk_reg_i.pack(fill=tk.X, padx=(18, 0), pady=(1, 6))
+        sync_regex_controls()
+
+        tk.Frame(frame, height=1, bg=self.BORDER_SOFT).pack(fill=tk.X, pady=(2, 6))
 
         tk.Label(
             frame,
@@ -9260,6 +9662,12 @@ class MultiTextReplacerApp:
             self.beginner_mode = dlg_beginner_var.get()
             self._refresh_beginner_badges()
 
+            self.regex_enabled = dlg_regex_enabled_var.get()
+            self.regex_mode = regex_mode_to_key(dlg_regex_mode_var.get())
+            self.regex_multiline = dlg_regex_multiline_var.get()
+            self.regex_dotall = dlg_regex_dotall_var.get()
+            self.regex_ignorecase = dlg_regex_ignorecase_var.get()
+
             self.history_limit = int(h_raw)
             self.backup_max_gens = int(g_raw)
             self.editor_font_size = int(fs_raw)
@@ -9389,10 +9797,9 @@ class MultiTextReplacerApp:
 
     def show_about_dialog(self):
         current_year = datetime.datetime.now().year
-        # Version: 1.2.0.0  # 2桁目(マイナー)を+1：謝辞表記と表示幅更新反映のため (2026-12-05)
         about_text = (
             "MultiTextReplacer - 複数行テキスト一括置換ツール\n"
-            "バージョン: 1.2.0.0\n"
+            f"バージョン: {APP_VERSION}\n"
             "（Unicode / 特殊文字対応・複数行一括置換ユーティリティ）\n\n"
             "【開発ステータス】\n"
             "  継続開発中（Active Development）\n"
@@ -9645,6 +10052,11 @@ class MultiTextReplacerApp:
             ModernDialog.show_warning(self.root, "確認", "「検索するテキスト」を入力してください。")
             return
 
+        compiled_pat, reg_err = self._prepare_search_matcher(search_str)
+        if reg_err:
+            ModernDialog.show_error(self.root, "正規表現エラー", reg_err)
+            return
+
         normalized_dir = os.path.normpath(target_dir)
         sub_label = "含む" if self.sub_var.get() else "含まない"
         exclude_disp = self.exclude_var.get().strip() or "(なし)"
@@ -9682,6 +10094,7 @@ class MultiTextReplacerApp:
             "exclude_str": self.exclude_var.get(),
             "enc_option": self.encoding_var.get(),
             "search_str": search_str,
+            "compiled_pat": compiled_pat,
             "backup_root_abs": abs_backup_root,
         }
 
@@ -9694,6 +10107,7 @@ class MultiTextReplacerApp:
                 search_snapshot["exclude_str"],
                 search_snapshot["enc_option"],
                 search_snapshot["search_str"],
+                search_snapshot["compiled_pat"],
                 search_snapshot["backup_root_abs"],
                 self.stop_event,
             ),
@@ -9734,6 +10148,7 @@ class MultiTextReplacerApp:
         exclude_str: str,
         enc_option: str,
         search_str: str,
+        compiled_pat: re.Pattern | None,
         backup_root_abs: str,
         stop_ev: threading.Event,
     ):
@@ -9792,8 +10207,10 @@ class MultiTextReplacerApp:
                         continue
 
                     norm_content = content.replace("\r\n", "\n").replace("\r", "\n")
-                    hit_count = norm_content.count(norm_search)
-
+                    if compiled_pat is not None:
+                        hit_count = len(list(compiled_pat.finditer(norm_content)))
+                    else:
+                        hit_count = norm_content.count(norm_search)
                     if hit_count > 0:
                         found_files += 1
                         total_hits += hit_count
@@ -9980,6 +10397,11 @@ class MultiTextReplacerApp:
             ModernDialog.show_warning(self.root, "確認", "「検索するテキスト」を入力してください。")
             return
 
+        compiled_pat, reg_err = self._prepare_search_matcher(search_str)
+        if reg_err:
+            ModernDialog.show_error(self.root, "正規表現エラー", reg_err)
+            return
+
         incompat = self._find_incompatible_encoding_chars(
             replace_str, targets, self.encoding_var.get()
         )
@@ -10025,11 +10447,22 @@ class MultiTextReplacerApp:
             self.open_replace_preview_dialog(proceed_to_replace=True)
             return
 
-        self._execute_replace_worker(targets, search_str, replace_str)
+        self._execute_replace_worker(targets, search_str, replace_str, compiled_pat=compiled_pat)
 
     def _execute_replace_worker(
-        self, targets: list[tuple[str, dict]], search_str: str, replace_str: str
+        self,
+        targets: list[tuple[str, dict]],
+        search_str: str,
+        replace_str: str,
+        compiled_pat: re.Pattern | None = None,
     ):
+        if compiled_pat is None:
+            pat_chk, reg_err = self._prepare_search_matcher(search_str)
+            if reg_err:
+                ModernDialog.show_error(self.root, "正規表現エラー", reg_err)
+                return
+            compiled_pat = pat_chk
+
         eff_mtime, eff_ctime, eff_atime = self._get_effective_date_flags()
         self._add_history("before_text_hist", search_str, strip_ws=False)
         if replace_str:
@@ -10048,6 +10481,12 @@ class MultiTextReplacerApp:
             "eff_mtime": eff_mtime,
             "eff_ctime": eff_ctime,
             "eff_atime": eff_atime,
+            "regex_enabled": bool(self.regex_enabled),
+            "regex_mode": regex_mode_to_key(self.regex_mode),
+            "regex_multiline": bool(self.regex_multiline),
+            "regex_dotall": bool(self.regex_dotall),
+            "regex_ignorecase": bool(self.regex_ignorecase),
+            "compiled_pat": compiled_pat,
             "backup_enabled": bool(self.backup_enabled),
             "backup_root_init": self._get_backup_root_dir(),
             "backup_max_gens": int(self.backup_max_gens),
@@ -10124,13 +10563,27 @@ class MultiTextReplacerApp:
                 else:
                     original_nl = self._detect_original_newline(content)
                     norm_content = content.replace("\r\n", "\n").replace("\r", "\n")
-                    count = norm_content.count(norm_search)
+                    count, replaced_norm, rep_err = count_and_replace_text(
+                        norm_content=norm_content,
+                        search_str=search_str,
+                        replace_str=replace_str,
+                        regex_enabled=worker_cfg["regex_enabled"],
+                        regex_mode=worker_cfg["regex_mode"],
+                        regex_multiline=worker_cfg["regex_multiline"],
+                        regex_dotall=worker_cfg["regex_dotall"],
+                        regex_ignorecase=worker_cfg["regex_ignorecase"],
+                        compiled_pattern=worker_cfg.get("compiled_pat"),
+                    )
+                    if rep_err:
+                        worker_error = rep_err
+                        error_files += 1
+                        self._safe_ui_after(0, self._mark_row_error, item_id)
+                        break
 
                     if count <= 0:
                         skipped_zero_files += 1
                         self._safe_ui_after(0, self._mark_row_skipped, item_id)
                     else:
-                        replaced_norm = norm_content.replace(norm_search, norm_replace)
                         final_content = self._apply_target_newline(
                             replaced_norm, original_nl, newline_choice
                         )
