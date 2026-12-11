@@ -1,26 +1,34 @@
 # Application: MultiTextReplacer - 複数行テキスト一括置換
-# Version: 1.3.0.0
-# 正規表現検索・置換機能（オン/オフ・適用モード・フラグ指定・安全制御）追加 (2026-12-10)
+# Version: 1.4.0.0
+# マイナーバージョン(2桁目)を +1: 機種依存文字の実体参照変換拡張・絵文字検出拡張・高DPI(PerMonitorV2)対応・設定読込元選択・旧DB削除/移行時確認・レクチャー用バックアップ削除のため
+# - 機種依存文字の数値文字実体参照(&#数値;)変換をD&D・貼付・置換実行へ拡張し、対象文字を拡充
+# - 絵文字・特殊文字の検出範囲を拡張（ZWJ・異体字選択子等）
+# - 高DPIスケーリングの初期化をPerMonitorV2優先へ改善
+# - 複数箇所に設定ファイルがある場合の読込元選択ダイアログ追加（縦横スクロールバー・×ボタン/Alt+F4抑止）
+# - .json存在時の旧DB削除確認および.db→.json移行時の旧DB扱い選択（削除/退避して削除/残す）・実パス＆-wal/-shm対象化・リトライ/ロック案内を追加
+# - レクチャーモード終了時の練習用バックアップデータ削除処理を追加
+# - ショートカット・貼付イベント登録のスコープ整理および不要コードの除去
+#
 # Copyright (c) 2016-2026 しくいちの散歩道
 # License: GNU General Public License v3 (GNUv3)
 # Repository: https://github.com/shikuichi/MultiTextReplacer
-# Status: Active Development (Continued)
 
-APP_VERSION = "1.3.0.0"
+
+APP_VERSION = "1.4.0.0"
 DEVELOPMENT_STATUS = "active"  # 継続開発中
 
-import queue
+import contextlib
 import copy
 import csv
 import ctypes
-import difflib
-from ctypes import wintypes
 import datetime
+import difflib
 import fnmatch
+import gc
 import json
 import math
 import os
-from pathlib import Path
+import queue
 import re
 import shlex
 import shutil
@@ -29,8 +37,11 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tkinter as tk
 import tkinter.font as tkfont
+from ctypes import wintypes
+from pathlib import Path
 from tkinter import filedialog, ttk
 
 # File timestamp restoration attributes
@@ -57,9 +68,44 @@ _WNDPROC = ctypes.WINFUNCTYPE(
 # Pattern for emoji, supplementary plane, and environment-sensitive characters
 _EMOJI_PATTERN = re.compile(
     "["
-    "\U0001F300-\U0001FAFF"
-    "\U00002600-\U000027BF"
+    "\u200D"
+    "\u203C\u2049"
+    "\u2122\u2139"
+    "\u2194-\u2199\u21A9-\u21AA"
+    "\u231A-\u231B"
+    "\u2328"
+    "\u23CF"
+    "\u23E9-\u23F3\u23F8-\u23FA"
+    "\u24C2"
+    "\u25AA-\u25AB\u25B6\u25C0"
+    "\u25FB-\u25FE"
+    "\u2600-\u27BF"
+    "\u2934-\u2935"
+    "\u2B05-\u2B07\u2B1B-\u2B1C"
+    "\u2B50\u2B55"
+    "\u3030\u303D"
+    "\u3297\u3299"
+    "\uFE0E-\uFE0F"
+    "\U0001F004"
+    "\U0001F0CF"
+    "\U0001F170-\U0001F171"
+    "\U0001F17E-\U0001F17F"
+    "\U0001F18E"
+    "\U0001F191-\U0001F19A"
     "\U0001F1E6-\U0001F1FF"
+    "\U0001F201-\U0001F202"
+    "\U0001F21A"
+    "\U0001F22F"
+    "\U0001F232-\U0001F23A"
+    "\U0001F250-\U0001F251"
+    "\U0001F300-\U0001F5FF"
+    "\U0001F3FB-\U0001F3FF"
+    "\U0001F600-\U0001F64F"
+    "\U0001F680-\U0001F6FF"
+    "\U0001F7E0-\U0001F7EB"
+    "\U0001F7F0"
+    "\U0001F900-\U0001F9FF"
+    "\U0001FA70-\U0001FAFF"
     "\U00010000-\U0010FFFF"
     "]",
     flags=re.UNICODE,
@@ -68,17 +114,34 @@ _EMOJI_PATTERN = re.compile(
 # Machine-dependent character pattern (converted only when explicitly enabled & confirmed)
 _DEPENDENT_CHAR_PATTERN = re.compile(
     "["
-    "\u2460-\u2473"
-    "\u3251-\u325F"
-    "\u32B1-\u32BF"
-    "\u2160-\u216B"
-    "\u2170-\u217B"
+    "\u2116\u2121"
+    "\u2160-\u2188"
+    "\u2190-\u21FF"
+    "\u2200-\u22FF"
+    "\u2460-\u24FF"
+    "\u25A0-\u27BF"
+    "\u3200-\u32FF"
     "\u3300-\u33FF"
-    "\uFFE2\uFFE5\uFFE6"
+    "\uF900-\uFAFF"
+    "\uFFE0-\uFFE6"
     "\u9AD9\u5D0E\u798B\u5165\u52DD\u5358\u53F6\u568E"
-    "]"
+    "\U0001F000-\U0001FAFF"
+    "\U00020000-\U0002A6DF"
+    "]",
+    flags=re.UNICODE,
 )
 
+def _is_dependent_or_non_cp932_char(ch: str) -> bool:
+    """機種依存文字または Shift_JIS (CP932) で表現できない文字かを判定"""
+    if not ch or ch in ("\r", "\n", "\t"):
+        return False
+    if _DEPENDENT_CHAR_PATTERN.match(ch):
+        return True
+    try:
+        ch.encode("cp932")
+        return False
+    except UnicodeEncodeError:
+        return True
 
 def find_machine_dependent_chars(text: str) -> list[str]:
     """機種依存文字を重複なしで抽出"""
@@ -86,12 +149,11 @@ def find_machine_dependent_chars(text: str) -> list[str]:
         return []
     found: list[str] = []
     seen: set[str] = set()
-    for ch in _DEPENDENT_CHAR_PATTERN.findall(text):
-        if ch not in seen:
+    for ch in text:
+        if _is_dependent_or_non_cp932_char(ch) and ch not in seen:
             seen.add(ch)
             found.append(ch)
     return found
-
 
 def convert_dependent_chars_to_entities(text: str, targets: list[str] | None = None) -> str:
     """指定文字（または検出された機種依存文字）を数値文字実体参照（&#コード;）へ変換"""
@@ -110,7 +172,6 @@ REGEX_MODE_OPTIONS = [
     "置換後のみ（通常検索 → 正規表現置換）",
     "両方（正規表現検索 → 正規表現置換）",
 ]
-
 def regex_mode_to_key(label: str | None) -> str:
     """表示ラベルまたはモード文字列を内部キー（search_only / replace_only / both）へ正規化"""
     val = (label or "").strip()
@@ -122,7 +183,6 @@ def regex_mode_to_key(label: str | None) -> str:
         return REGEX_MODE_BOTH
     return REGEX_MODE_SEARCH_ONLY
 
-
 def regex_key_to_label(key: str | None) -> str:
     """内部正規表現モードキーを UI 表示用の選択肢ラベルへ変換"""
     k = regex_mode_to_key(key)
@@ -131,7 +191,6 @@ def regex_key_to_label(key: str | None) -> str:
     if k == REGEX_MODE_BOTH:
         return REGEX_MODE_OPTIONS[2]
     return REGEX_MODE_OPTIONS[0]
-
 
 def build_regex_flags(multiline: bool = True, dotall: bool = False, ignorecase: bool = False) -> int:
     """指定された真偽値オプションから re モジュールのフラグビットマスクを構築"""
@@ -143,7 +202,6 @@ def build_regex_flags(multiline: bool = True, dotall: bool = False, ignorecase: 
     if ignorecase:
         flags |= re.IGNORECASE
     return flags
-
 
 def compile_search_regex(
     search_str: str,
@@ -162,7 +220,6 @@ def compile_search_regex(
         return compiled, None
     except re.error as exc:
         return None, f"正規表現の構文エラー: {exc}"
-
 def _unescape_replacement_text(text: str) -> str:
     """置換文字列内のエスケープ（\\n, \\t, \\\\, \\xHH, \\uHHHH など）を実文字へ展開し、後方参照（\\1, \\g<name>）は保持"""
     if not text or "\\" not in text:
@@ -220,7 +277,6 @@ def _unescape_replacement_text(text: str) -> str:
 
 _BACKREF_TOKEN_PATTERN = re.compile(r"\\(?:[1-9]|g<[^>]+>)")
 
-
 def _prepare_regex_sub_template(unescaped_repl: str) -> str:
     """展開済み置換文字列から後方参照トークンのみを保護し、リテラルのバックスラッシュを re.sub 用にエスケープ"""
     parts: list[str] = []
@@ -231,7 +287,6 @@ def _prepare_regex_sub_template(unescaped_repl: str) -> str:
         last = m.end()
     parts.append(unescaped_repl[last:].replace("\\", "\\\\"))
     return "".join(parts)
-
 def count_and_replace_text(
     norm_content: str,
     search_str: str,
@@ -393,7 +448,6 @@ CUSTOM_SYNTAX_SPECS: dict[str, dict] = {
     },
 }
 
-
 def resolve_app_base_dir() -> str:
     """アプリ本体（.exe または .py）があるフォルダを返す"""
     onefile_parent = os.environ.get("NUITKA_ONEFILE_PARENT", "").strip()
@@ -413,7 +467,6 @@ def resolve_app_base_dir() -> str:
         return os.path.dirname(os.path.realpath(os.path.abspath(__file__)))
 
     return os.path.dirname(os.path.realpath(os.path.abspath(sys.executable)))
-
 
 def is_temp_path(path: str) -> bool:
     """指定パスがシステムやユーザーのテンポラリ領域配下か判定"""
@@ -441,7 +494,6 @@ def is_temp_path(path: str) -> bool:
         return False
     return False
 
-
 def is_protected_install_dir(dir_path: str) -> bool:
     """Program Files 等の保護領域に設置されているか判定"""
     if not dir_path:
@@ -468,7 +520,6 @@ def is_protected_install_dir(dir_path: str) -> bool:
         return True
     return False
 
-
 def get_user_app_data_dir() -> str:
     """ユーザー領域のアプリデータルートを返す"""
     local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
@@ -476,16 +527,13 @@ def get_user_app_data_dir() -> str:
         return os.path.normpath(os.path.join(local_app_data, "MultiTextReplacer"))
     return os.path.normpath(os.path.join(str(Path.home()), ".multitext_replacer"))
 
-
 def get_user_settings_dir() -> str:
     """ユーザー領域の設定フォルダを返す"""
     return os.path.normpath(os.path.join(get_user_app_data_dir(), _DEFAULT_SETTING_DIRNAME))
 
-
 def get_user_backup_dir() -> str:
     """ユーザー領域の既定バックアップフォルダを返す"""
     return os.path.normpath(os.path.join(get_user_app_data_dir(), "backups"))
-
 
 def is_dir_writable(dir_path: str) -> bool:
     """指定ディレクトリを作成・書き込み可能かテストする"""
@@ -502,7 +550,6 @@ def is_dir_writable(dir_path: str) -> bool:
     except OSError:
         return False
 
-
 def is_restricted_write_location(app_base_dir: str) -> bool:
     """書き込みが制限されそうな設置場所か判定"""
     if is_protected_install_dir(app_base_dir):
@@ -512,7 +559,6 @@ def is_restricted_write_location(app_base_dir: str) -> bool:
     if not is_dir_writable(os.path.join(app_base_dir, _DEFAULT_SETTING_DIRNAME)):
         return True
     return False
-
 
 def load_merged_syntax_specs(ext_file_path: str | None) -> tuple[dict[str, dict], str | None]:
     """内蔵の10言語定義と外部JSON定義ファイルを統合して返す（重複・優先度競合を抑制）"""
@@ -588,12 +634,11 @@ def load_merged_syntax_specs(ext_file_path: str | None) -> tuple[dict[str, dict]
 
     return merged, None
 
-
 def is_graphical_special_char(ch: str) -> str | None:
     """絵文字や補助面文字・環境差の出やすい記号を判定し種別を返す"""
     if not ch:
         return None
-    if _EMOJI_PATTERN.match(ch):
+    if ch in ("\u200D", "\uFE0E", "\uFE0F") or _EMOJI_PATTERN.match(ch):
         return "emoji"
     code = ord(ch)
     if (0xE000 <= code <= 0xF8FF) or (0xF0000 <= code <= 0xFFFFD) or (0x100000 <= code <= 0x10FFFD):
@@ -611,18 +656,15 @@ class FileDateSnapshot:
         self.mtime_ns: int = stat_result.st_mtime_ns
         self.ctime_ns: int = getattr(stat_result, "st_ctime_ns", stat_result.st_mtime_ns)
 
-
 def _ns_to_filetime(ns: int) -> wintypes.FILETIME:
     """ナノ秒単位のタイムスタンプをファイル時刻構造体へ変換"""
     epoch_as_filetime = 116444736000000000
     intervals = epoch_as_filetime + (ns // 100)
     return wintypes.FILETIME(intervals & 0xFFFFFFFF, (intervals >> 32) & 0xFFFFFFFF)
 
-
 def capture_file_dates(file_path: str) -> FileDateSnapshot:
     """対象ファイルの現在の日時を取得"""
     return FileDateSnapshot(os.stat(file_path))
-
 
 def restore_file_dates(
     file_path: str,
@@ -666,19 +708,30 @@ def restore_file_dates(
                 )
             finally:
                 kernel32.CloseHandle(handle)
-
-
 def enable_high_dpi_and_modern_window():
-    """高DPIスケーリングを有効化"""
+    """高DPIスケーリングを有効化（PerMonitorV2 優先）"""
     if sys.platform == "win32":
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = HANDLE(-4)
         try:
-            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+            user32 = ctypes.windll.user32
+            set_ctx = getattr(user32, "SetProcessDpiAwarenessContext", None)
+            if set_ctx is not None:
+                set_ctx.argtypes = [ctypes.c_void_p]
+                set_ctx.restype = wintypes.BOOL
+                if set_ctx(ctypes.c_void_p(-4)):
+                    return
+        except Exception:
+            pass
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
         except Exception:
             try:
-                ctypes.windll.user32.SetProcessDPIAware()
+                ctypes.windll.shcore.SetProcessDpiAwareness(1)
             except Exception:
-                pass
-
+                try:
+                    ctypes.windll.user32.SetProcessDPIAware()
+                except Exception:
+                    pass
 
 def apply_titlebar_color(win: tk.Misc, hex_color: str = "#ffffff"):
     """タイトルバーの色をアプリ背景と合わせる"""
@@ -698,7 +751,6 @@ def apply_titlebar_color(win: tk.Misc, hex_color: str = "#ffffff"):
         )
     except Exception:
         pass
-
 
 def _install_dropfiles_hook(
     widget: tk.Misc,
@@ -933,7 +985,6 @@ class AntiAliasedCornerCache:
         )
         cls._cache[key] = result
         return result
-
 
 def draw_smooth_rounded_box(
     canvas: tk.Canvas,
@@ -2980,13 +3031,291 @@ class MultiTextReplacerApp:
         except (OSError, sqlite3.Error):
             pass
 
+    def _collect_existing_storage_candidates(self) -> list[dict]:
+        """プログラム直下・ユーザー領域に存在する設定ファイル候補を収集する"""
+        prog_dir = os.path.normpath(os.path.join(self.app_base_dir, _DEFAULT_SETTING_DIRNAME))
+        user_dir = os.path.normpath(get_user_settings_dir())
+
+        scope_dirs: list[tuple[str, str]] = []
+        if os.path.normcase(prog_dir) != os.path.normcase(user_dir):
+            scope_dirs.append(("プログラム直下", prog_dir))
+            scope_dirs.append(("ユーザーフォルダ", user_dir))
+        else:
+            scope_dirs.append(("設定フォルダ", user_dir))
+
+        candidates: list[dict] = []
+        seen_paths: set[str] = set()
+
+        for scope_label, s_dir in scope_dirs:
+            for fmt in ("json", "db"):
+                fpath = self._default_file_for_format(fmt, s_dir)
+                if not os.path.isfile(fpath) or is_temp_path(fpath):
+                    continue
+                norm_p = os.path.normcase(os.path.abspath(fpath))
+                if norm_p in seen_paths:
+                    continue
+                seen_paths.add(norm_p)
+                try:
+                    mtime_str = datetime.datetime.fromtimestamp(
+                        os.path.getmtime(fpath)
+                    ).strftime("%Y-%m-%d %H:%M:%S")
+                except OSError:
+                    mtime_str = "不明"
+                candidates.append(
+                    {
+                        "scope": scope_label,
+                        "dir": s_dir,
+                        "fmt": fmt,
+                        "path": os.path.normpath(fpath),
+                        "mtime": mtime_str,
+                    }
+                )
+        return candidates
+
+    def _remove_sysmenu_style(self, win: tk.Toplevel):
+        """Windows で WS_SYSMENU を外して右上の × ボタンを非表示にし、Alt+F4 も抑止する"""
+        win.protocol("WM_DELETE_WINDOW", lambda: None)
+        win.bind("<Alt-F4>", lambda _e: "break")
+        if sys.platform != "win32":
+            return
+
+        def _apply_style():
+            try:
+                if not win.winfo_exists():
+                    return
+                win.update_idletasks()
+                user32 = ctypes.windll.user32
+                raw_id = win.winfo_id()
+                parent_hwnd = user32.GetParent(raw_id)
+                hwnd = wintypes.HWND(parent_hwnd if parent_hwnd else raw_id)
+
+                gwl_style = -16
+                ws_sysmenu = 0x00080000
+                swp_nosize = 0x0001
+                swp_nomove = 0x0002
+                swp_nozorder = 0x0004
+                swp_framechanged = 0x0020
+
+                is_64bit = ctypes.sizeof(ctypes.c_void_p) == 8
+                long_ptr_type = ctypes.c_size_t if is_64bit else ctypes.c_ulong
+
+                get_style = user32.GetWindowLongPtrW if is_64bit else user32.GetWindowLongW
+                set_style = user32.SetWindowLongPtrW if is_64bit else user32.SetWindowLongW
+                get_style.argtypes = [wintypes.HWND, ctypes.c_int]
+                get_style.restype = long_ptr_type
+                set_style.argtypes = [wintypes.HWND, ctypes.c_int, long_ptr_type]
+                set_style.restype = long_ptr_type
+
+                user32.SetWindowPos.argtypes = [
+                    wintypes.HWND,
+                    wintypes.HWND,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_uint,
+                ]
+                user32.SetWindowPos.restype = wintypes.BOOL
+
+                cur_style = int(get_style(hwnd, gwl_style))
+                if cur_style & ws_sysmenu:
+                    new_style = cur_style & ~ws_sysmenu
+                    set_style(hwnd, gwl_style, new_style)
+                    user32.SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        swp_nosize | swp_nomove | swp_nozorder | swp_framechanged,
+                    )
+            except Exception:
+                pass
+
+        _apply_style()
+        win.after(10, _apply_style)
+
+    def _prompt_choose_storage_candidate(self, candidates: list[dict]) -> dict:
+        """複数箇所に設定ファイルがある場合に、読み込むファイルをユーザーに選ばせる"""
+        dlg = tk.Toplevel(self.root)
+        dlg.title("設定ファイルの読み込み元を選択")
+        dlg.geometry("700x340")
+        dlg.minsize(540, 260)
+        dlg.resizable(True, True)
+        dlg.configure(bg=self.BG_CARD)
+        dlg.transient(self.root)
+        dlg.grab_set()
+        apply_titlebar_color(dlg, self.BG_CARD)
+
+        frame = tk.Frame(dlg, bg=self.BG_CARD, padx=18, pady=14)
+        frame.pack(fill=tk.BOTH, expand=True)
+
+        tk.Label(
+            frame,
+            text="ユーザーフォルダとプログラム直下の両方に設定ファイルが見つかりました。\n"
+            "どちらを読み込みますか？（いずれかを選択して確定してください）",
+            justify=tk.LEFT,
+            anchor="w",
+            bg=self.BG_CARD,
+            fg=self.TEXT_MAIN,
+            font=("Meiryo UI", 9, "bold"),
+        ).pack(fill=tk.X, pady=(0, 8))
+
+        list_wrap = tk.Frame(frame, bg=self.BG_SURFACE, relief=tk.SOLID, bd=1)
+        list_wrap.pack(fill=tk.BOTH, expand=True, pady=(0, 12))
+
+        lb = tk.Listbox(
+            list_wrap,
+            font=("Meiryo UI", 9),
+            bg=self.BG_SURFACE,
+            fg=self.TEXT_MAIN,
+            selectbackground="#eff6ff",
+            selectforeground=self.ACCENT_BLUE,
+            exportselection=False,
+            bd=0,
+            highlightthickness=0,
+            height=6,
+        )
+        vsb = ModernScrollbar(
+            list_wrap,
+            orient=tk.VERTICAL,
+            command=lb.yview,
+            bg_track=self.BG_SURFACE,
+            thickness=10,
+            always_show=False,
+        )
+        hsb = ModernScrollbar(
+            list_wrap,
+            orient=tk.HORIZONTAL,
+            command=lb.xview,
+            bg_track=self.BG_SURFACE,
+            thickness=10,
+            always_show=False,
+        )
+        lb.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+
+        lb.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
+        list_wrap.grid_rowconfigure(0, weight=1)
+        list_wrap.grid_columnconfigure(0, weight=1)
+
+        for cand in candidates:
+            lb.insert(
+                tk.END,
+                f"[{cand['scope']}]  {cand['path']}   (更新: {cand['mtime']})",
+            )
+        lb.selection_set(0)
+        lb.activate(0)
+
+        def _sync_list_scrollbars(_e=None):
+            try:
+                lb.update_idletasks()
+                yf, yl = lb.yview()
+                xf, xl = lb.xview()
+                vsb.set(yf, yl)
+                hsb.set(xf, xl)
+            except tk.TclError:
+                pass
+
+        list_wrap.bind("<Configure>", _sync_list_scrollbars)
+        dlg.after(30, _sync_list_scrollbars)
+
+        chosen_idx = {"idx": 0}
+
+        def confirm_choice():
+            sel = lb.curselection()
+            chosen_idx["idx"] = int(sel[0]) if sel else 0
+            dlg.destroy()
+
+        btn_row = tk.Frame(frame, bg=self.BG_CARD)
+        btn_row.pack(fill=tk.X)
+
+        RoundedButton(
+            btn_row,
+            text="この設定を読み込む",
+            command=confirm_choice,
+            bg_outer=self.BG_CARD,
+            variant="primary",
+            width=156,
+            height=30,
+            radius=8,
+            font=("Meiryo UI", 9, "bold"),
+        ).pack(side=tk.RIGHT)
+
+        dlg.bind("<Return>", lambda _e: confirm_choice())
+        lb.bind("<Double-Button-1>", lambda _e: confirm_choice())
+
+        dlg.update_idletasks()
+        px = self.root.winfo_rootx() + (self.root.winfo_width() - dlg.winfo_width()) // 2
+        py = self.root.winfo_rooty() + (self.root.winfo_height() - dlg.winfo_height()) // 2
+        dlg.geometry(f"+{max(20, px)}+{max(20, py)}")
+        dlg.deiconify()
+        self._remove_sysmenu_style(dlg)
+        dlg.lift()
+        dlg.focus_set()
+        self.root.wait_window(dlg)
+        return candidates[chosen_idx["idx"]]
+
+    def _prompt_delete_stale_db_when_json_exists(self, json_path: str):
+        """同一フォルダに .json 設定ファイルがある場合に、対応する .db を削除するかユーザーに尋ねる"""
+        if not json_path or is_temp_path(json_path):
+            return
+        parent_dir = os.path.dirname(os.path.abspath(json_path))
+        db_path = os.path.normpath(os.path.join(parent_dir, f"{_CONFIG_BASENAME}.db"))
+        if not os.path.isfile(db_path):
+            return
+
+        should_delete = ModernDialog.ask_yes_no(
+            self.root,
+            "旧DBファイルの削除確認",
+            f"JSON設定ファイルが見つかりました:\n{json_path}\n\n"
+            f"同じ場所に古いDBファイルが存在します:\n{db_path}\n\n"
+            "この .db ファイルを削除しますか？",
+            confirm_text="削除する",
+            cancel_text="残す",
+            variant="primary",
+        )
+        if not should_delete:
+            return
+
+        failed_msgs: list[str] = []
+        for target_p in (db_path, f"{db_path}-wal", f"{db_path}-shm"):
+            if os.path.isfile(target_p):
+                try:
+                    os.remove(target_p)
+                except OSError as exc:
+                    failed_msgs.append(f"{target_p}: {exc}")
+
+        if failed_msgs:
+            ModernDialog.show_warning(
+                self.root,
+                "DB削除エラー",
+                "一部のファイルを削除できませんでした。\n\n" + "\n".join(failed_msgs),
+            )
+        elif hasattr(self, "status_msg_var"):
+            self.status_msg_var.set(f"旧DBファイルを削除しました: {db_path}")
+
     def _detect_existing_storage(self):
+        candidates = self._collect_existing_storage_candidates()
+        scopes_found = {c["scope"] for c in candidates}
+
+        if len(scopes_found) >= 2:
+            picked = self._prompt_choose_storage_candidate(candidates)
+            self.default_settings_dir = picked["dir"]
+            if picked["fmt"] == "json":
+                self._prompt_delete_stale_db_when_json_exists(picked["path"])
+            return picked["fmt"], picked["path"], ""
+
         loc_fmt, loc_path, loc_custom = self._read_storage_locator()
         if loc_fmt and loc_path:
             if loc_fmt == "json" and os.path.isfile(loc_path):
+                self._prompt_delete_stale_db_when_json_exists(loc_path)
                 return "json", loc_path, loc_custom
             default_json = self._default_file_for_format("json", self.default_settings_dir)
             if os.path.isfile(default_json):
+                self._prompt_delete_stale_db_when_json_exists(default_json)
                 return "json", default_json, loc_custom
             return loc_fmt, loc_path, loc_custom
 
@@ -2997,6 +3326,7 @@ class MultiTextReplacerApp:
             default_json = self._default_file_for_format("json", s_dir)
             default_db = self._default_file_for_format("db", s_dir)
             if os.path.isfile(default_json):
+                self._prompt_delete_stale_db_when_json_exists(default_json)
                 return "json", default_json, ""
             if os.path.isfile(default_db):
                 return "db", default_db, ""
@@ -3334,6 +3664,187 @@ class MultiTextReplacerApp:
         except (OSError, sqlite3.Error) as exc:
             self._fallback_storage_to_user_or_memory(self.storage_path, str(exc), snapshot=snapshot)
 
+    def _safe_remove_file_with_retry(self, target_path: str) -> tuple[bool, str | None]:
+        """使用中ロックを想定し、GC後に数回リトライしてファイル削除を試みる"""
+        if not os.path.isfile(target_path):
+            return True, None
+        gc.collect()
+        last_exc: OSError | None = None
+        for _ in range(3):
+            try:
+                os.remove(target_path)
+                return True, None
+            except OSError as exc:
+                last_exc = exc
+                time.sleep(0.05)
+        return False, f"{target_path}: {last_exc}"
+
+    def _remove_sidecar_files(self, base_file_path: str) -> list[str]:
+        """対象DBパスに紐づく -wal / -shm ファイルを削除し、失敗したパス一覧を返す"""
+        failed: list[str] = []
+        for suffix in ("-wal", "-shm"):
+            sidecar = f"{base_file_path}{suffix}"
+            if os.path.isfile(sidecar):
+                ok, err_msg = self._safe_remove_file_with_retry(sidecar)
+                if not ok and err_msg:
+                    failed.append(err_msg)
+        return failed
+
+    def _prompt_old_db_action_after_json_migration(self, old_db_path: str) -> str:
+        """JSONへの移行完了後、旧 .db ファイルの扱い（削除／退避して削除／残す）をユーザーに選択させる"""
+        dlg = tk.Toplevel(self.root)
+        dlg.title("旧DBファイルの取り扱い選択")
+        dlg.geometry("540x240")
+        dlg.resizable(False, False)
+        dlg.configure(bg=self.BG_CARD)
+        dlg.transient(self.root)
+        dlg.grab_set()
+        apply_titlebar_color(dlg, self.BG_CARD)
+
+        chosen_action = {"val": "keep"}
+
+        frame = tk.Frame(dlg, bg=self.BG_CARD, padx=20, pady=16)
+        frame.pack(fill=tk.BOTH, expand=True)
+
+        tk.Label(
+            frame,
+            text="JSON設定ファイルへの移行が完了しました。\n"
+            "移行元の旧DBファイル（および関連する -wal / -shm）をどのように扱いますか？",
+            justify=tk.LEFT,
+            anchor="w",
+            bg=self.BG_CARD,
+            fg=self.TEXT_MAIN,
+            font=("Meiryo UI", 9, "bold"),
+        ).pack(fill=tk.X, pady=(0, 6))
+
+        tk.Label(
+            frame,
+            text=f"対象パス:\n{old_db_path}",
+            justify=tk.LEFT,
+            anchor="w",
+            wraplength=490,
+            bg=self.BG_SURFACE,
+            fg=self.TEXT_SUB,
+            font=("Consolas", 8),
+            padx=8,
+            pady=6,
+        ).pack(fill=tk.X, pady=(0, 14))
+
+        def _select_and_close(action_key: str):
+            chosen_action["val"] = action_key
+            dlg.destroy()
+
+        btn_row = tk.Frame(frame, bg=self.BG_CARD)
+        btn_row.pack(fill=tk.X, side=tk.BOTTOM)
+
+        RoundedButton(
+            btn_row,
+            text="残す",
+            command=lambda: _select_and_close("keep"),
+            bg_outer=self.BG_CARD,
+            variant="secondary",
+            width=84,
+            height=30,
+            radius=8,
+        ).pack(side=tk.RIGHT)
+
+        RoundedButton(
+            btn_row,
+            text="退避して削除",
+            command=lambda: _select_and_close("backup"),
+            bg_outer=self.BG_CARD,
+            variant="secondary",
+            width=116,
+            height=30,
+            radius=8,
+        ).pack(side=tk.RIGHT, padx=(0, 8))
+
+        RoundedButton(
+            btn_row,
+            text="削除する",
+            command=lambda: _select_and_close("delete"),
+            bg_outer=self.BG_CARD,
+            variant="primary",
+            width=96,
+            height=30,
+            radius=8,
+            font=("Meiryo UI", 9, "bold"),
+        ).pack(side=tk.RIGHT, padx=(0, 8))
+
+        dlg.bind("<Escape>", lambda _e: _select_and_close("keep"))
+        dlg.protocol("WM_DELETE_WINDOW", lambda: _select_and_close("keep"))
+
+        dlg.update_idletasks()
+        px = self.root.winfo_rootx() + (self.root.winfo_width() - dlg.winfo_width()) // 2
+        py = self.root.winfo_rooty() + (self.root.winfo_height() - dlg.winfo_height()) // 2
+        dlg.geometry(f"+{max(20, px)}+{max(20, py)}")
+        dlg.deiconify()
+        dlg.focus_set()
+        self.root.wait_window(dlg)
+        return chosen_action["val"]
+
+    def _dispose_migrated_old_storage(self, old_storage_path: str, old_fmt: str):
+        """移行完了後に旧ストレージ（特に旧 .db）を削除または退避する"""
+        if not old_storage_path or not os.path.isfile(old_storage_path):
+            return
+        if os.path.normcase(os.path.abspath(old_storage_path)) == os.path.normcase(
+            os.path.abspath(self.storage_path)
+        ):
+            return
+
+        if old_fmt == "db" and self.storage_format == "json":
+            action = self._prompt_old_db_action_after_json_migration(old_storage_path)
+            if action == "keep":
+                if hasattr(self, "status_msg_var"):
+                    self.status_msg_var.set(f"旧DBファイルを残しました: {old_storage_path}")
+                return
+
+            failed: list[str] = []
+            if action == "backup":
+                stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                bak_old = f"{old_storage_path}.{stamp}.migrated_bak"
+                try:
+                    shutil.copy2(old_storage_path, bak_old)
+                except OSError as exc:
+                    ModernDialog.show_warning(
+                        self.root,
+                        "退避エラー",
+                        f"旧DBファイルの退避に失敗したため、削除を中止しました。\n\n{exc}",
+                    )
+                    return
+
+            ok_main, main_err = self._safe_remove_file_with_retry(old_storage_path)
+            if not ok_main and main_err:
+                failed.append(main_err)
+
+            failed.extend(self._remove_sidecar_files(old_storage_path))
+
+            if failed:
+                ModernDialog.show_warning(
+                    self.root,
+                    "旧DB削除スキップ（使用中の可能性）",
+                    "プログラムや他プロセスがファイルを参照中のため、一部の旧DBファイルを削除できませんでした。\n"
+                    "JSONへの移行自体は完了しています。アプリ終了後に該当ファイルを確認・削除してください。\n\n"
+                    + "\n".join(failed),
+                )
+                if hasattr(self, "status_msg_var"):
+                    self.status_msg_var.set("旧DBファイルが使用中のため削除をスキップしました（JSON移行は完了）")
+            elif hasattr(self, "status_msg_var"):
+                verb = "退避して削除" if action == "backup" else "削除"
+                self.status_msg_var.set(f"旧DBファイルを{verb}しました: {old_storage_path}")
+            return
+
+        try:
+            bak_old = f"{old_storage_path}.migrated_bak"
+            try:
+                shutil.copy2(old_storage_path, bak_old)
+            except OSError:
+                pass
+            self._safe_remove_file_with_retry(old_storage_path)
+            self._remove_sidecar_files(old_storage_path)
+        except OSError:
+            pass
+
     def _apply_storage_change(self, new_fmt: str, new_custom_path: str) -> bool:
         fmt_clean = self._normalize_storage_format(new_fmt)
         raw_path = self._sanitize_storage_path(new_custom_path)
@@ -3413,28 +3924,8 @@ class MultiTextReplacerApp:
             }
         )
 
-        if (
-            old_storage_path
-            and os.path.normcase(os.path.abspath(old_storage_path))
-            != os.path.normcase(os.path.abspath(self.storage_path))
-            and self._verify_store_integrity(self.storage_format, self.storage_path, snap)
-        ):
-            try:
-                if os.path.isfile(old_storage_path):
-                    bak_old = f"{old_storage_path}.migrated_bak"
-                    try:
-                        shutil.copy2(old_storage_path, bak_old)
-                    except OSError:
-                        pass
-                    os.remove(old_storage_path)
-                for suffix in ("-wal", "-shm"):
-                    sidecar = old_storage_path + suffix
-                    if os.path.isfile(sidecar):
-                        os.remove(sidecar)
-            except OSError:
-                pass
-        elif old_fmt == "json" and self._json_store_corrupted:
-            pass
+        if self._verify_store_integrity(self.storage_format, self.storage_path, snap):
+            self._dispose_migrated_old_storage(old_storage_path, old_fmt)
 
         return True
 
@@ -5153,7 +5644,6 @@ class MultiTextReplacerApp:
         if gen_path not in self._demo_created_backup_dirs:
             self._demo_created_backup_dirs.append(gen_path)
         return gen_path
-        return os.path.join(demo_bk_dir, run_name)
 
     def _open_demo_backup_restore_dialog(
         self,
@@ -6591,13 +7081,22 @@ class MultiTextReplacerApp:
                 ),
                 add="+",
             )
-            widget.bind(
-                "<<Paste>>",
-                lambda e, w=widget: self._safe_ui_after(
-                    20, self._trigger_text_decorations_after_input, w
-                ),
-                add="+",
-            )
+
+            def _on_paste_with_check(_e, w=widget):
+                def _after_paste():
+                    self._trigger_text_decorations_after_input(w)
+                    if w == self.before_text:
+                        self._maybe_convert_widget_dependent_entities(
+                            self.before_text, "貼り付けられた検索テキスト"
+                        )
+                    elif w == self.after_text:
+                        self._maybe_convert_widget_dependent_entities(
+                            self.after_text, "貼り付けられた置換後テキスト"
+                        )
+
+                self._safe_ui_after(30, _after_paste)
+
+            widget.bind("<<Paste>>", _on_paste_with_check, add="+")
 
         self.root.bind("<Control-n>", lambda e: self.new_process())
         self.root.bind("<Control-s>", lambda e: self.save_log())
@@ -6632,6 +7131,30 @@ class MultiTextReplacerApp:
                 on_drop_callback=self._handle_dropped_paths,
                 keepalive_refs=self._dnd_wndprocs,
             )
+
+    def _maybe_convert_widget_dependent_entities(self, widget: tk.Text, context_label: str):
+        if getattr(self, "_in_entity_prompt", False):
+            return
+        if not self.entity_convert_enabled or not self._is_ui_alive():
+            return
+        try:
+            if not widget.winfo_exists():
+                return
+            current_text = widget.get("1.0", "end-1c")
+        except tk.TclError:
+            return
+
+        if not current_text or not find_machine_dependent_chars(current_text):
+            return
+
+        self._in_entity_prompt = True
+        try:
+            converted = self._maybe_convert_dependent_entities(current_text, context_label)
+            if converted != current_text:
+                self._replace_text_widget_content(widget, converted)
+                self.status_msg_var.set(f"{context_label}の機種依存文字を数値文字実体参照へ変換しました")
+        finally:
+            self._in_entity_prompt = False
 
     def _maybe_convert_dependent_entities(
         self, text: str, context_label: str, parent_win: tk.Misc | None = None
@@ -9208,7 +9731,7 @@ class MultiTextReplacerApp:
 
         ModernCheckbutton(
             frame,
-            text="機種依存文字の文字実体参照変換を確認する（要注意）",
+            text="特殊文字・機種依存文字を数値文字参照に変換する機能を有効化（実験的機能・要注意）",
             variable=dlg_entity_convert_var,
             bg_outer=self.BG_CARD,
             font=font_norm,
@@ -10456,6 +10979,13 @@ class MultiTextReplacerApp:
 
         search_str = self.before_text.get("1.0", "end-1c")
         replace_str = self.after_text.get("1.0", "end-1c")
+        if self.entity_convert_enabled and replace_str and find_machine_dependent_chars(replace_str):
+            converted_replace = self._maybe_convert_dependent_entities(
+                replace_str, "置き換えるテキスト"
+            )
+            if converted_replace != replace_str:
+                replace_str = converted_replace
+                self._replace_text_widget_content(self.after_text, replace_str)
         if not search_str:
             ModernDialog.show_warning(self.root, "確認", "「検索するテキスト」を入力してください。")
             return
