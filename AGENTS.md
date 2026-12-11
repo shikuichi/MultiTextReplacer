@@ -27,7 +27,7 @@
 - `AntiAliasedCornerCache`: 8×8（64サブピクセル）のスーパーサンプリングで角丸パーツの `tk.PhotoImage` を生成・キャッシュする。新しいカスタムウィジェットを追加する際はこの描画基盤を利用すること。
 - `ModernScrollbar` / `RoundedCard` / `RoundedField` / `RoundedButton` / `ModernCheckbutton` / `ModernPopupMenu` / `ModernMenuBar` / `ModernSelectBox` / `ModernComboInput` / `ModernDialog`: 標準ダイアログ（`tkinter.messagebox`）ではなく `ModernDialog` を使用すること。
 - Windows固有API（`ctypes`）:
-  - 高DPIスケーリング（`SetProcessDpiAwareness`）
+  - 高DPIスケーリング（`SetProcessDpiAwarenessContext` による PerMonitorV2 優先適用、および `SetProcessDpiAwareness` へのフォールバック）と、モーダル選択ダイアログでの `WS_SYSMENU` 非表示／`Alt+F4` 抑止
   - DWMタイトルバー配色変更（`DwmSetWindowAttribute`）
   - エクスプローラーからのドラッグ＆ドロップ（`WM_DROPFILES` サブクラス化フック＋`PyGILState_Ensure` によるスレッド安全なキュー処理）
   - Windowsファイル作成日時（`ctime`）復元（`CreateFileW` + `SetFileTime`）
@@ -38,25 +38,30 @@
 - 保存先パスは `%LOCALAPPDATA%\MultiTextReplacer\setting\storage_location.db`（ロケーターDB）で管理する。
 - `C:\Program Files\` 等の書き込み制限領域（`is_restricted_write_location`）に配置された場合は、自動的に `%LOCALAPPDATA%\MultiTextReplacer` 配下へ保存先を切り替える。
 - テンポラリディレクトリ（`TEMP` / `TMP` / `tempfile.gettempdir()`）配下のパスは設定や履歴に永続化しない（`is_temp_path` で除外）。
-- JSON読み込み破損時は `.corrupt_<timestamp>` に退避し、既存データの自動上書きを停止する。
+- プログラム直下とユーザーフォルダの両方に設定ファイルが存在する場合は、縦横スクロールバー付き選択ダイアログでどちらを読み込むかユーザーに確定させる。
+- `.json` 設定ファイルがある場合や `.db` から `.json` へ移行した場合は、実パス基準で旧 `.db`（および `-wal` / `-shm`）の削除・退避・保持を確認し、使用中ロック等で削除できない場合も GC＋リトライ後に安全に案内して続行する。
 
 ### 3. 正規表現検索・置換エンジン（v1.3.0.0〜）
 - `compile_search_regex` / `count_and_replace_text` / `_unescape_replacement_text` により、オン/オフ切替、適用モード（`search_only` / `replace_only` / `both`）、フラグ指定（`MULTILINE` / `DOTALL` / `IGNORECASE`）、構文・展開エラー検出を提供する。
 - 設定キーは `regex_enabled` / `regex_mode` / `regex_multiline` / `regex_dotall` / `regex_ignorecase` で永続化する。
 
-### 4. バックアップとレクチャーモードの安全性
-- 置換実行前のバックアップは `mtr_bk_*` フォルダ配下に相対パスを維持して保存し、`backup_info.txt` と `backup_manifest.json` を生成する。
-- レクチャーモード（全7ステップ）は一時フォルダ（`tempfile.mkdtemp(prefix="mtr_demo_")`）を使用し、終了時・ウィンドウクローズ時に画面入力・一時フォルダ・練習用バックアップ・練習用プリセットを完全に削除する。
+### 4. 機種依存文字・絵文字/特殊文字の検出と実体参照変換（v1.4.0.0〜）
+- 囲み文字・丸数字・ローマ数字・CJK互換漢字・異体字・非CP932文字を対象に、D&D・テキスト貼り付け（`<<Paste>>`）・一括置換実行時の確認付き数値文字実体参照（`&#数値;`）変換をサポートする。
+- ZWJ、異体字選択子、肌色修飾子、拡張絵文字ブロックを含む絵文字・特殊文字の検出とグラフィカル強調表示を行う。
 
-### 5. スレッド・UI安全性
+### 5. バックアップとレクチャーモードの安全性
+- 置換実行前のバックアップは `mtr_bk_*` フォルダ配下に相対パスを維持して保存し、`backup_info.txt` と `backup_manifest.json` を生成する。
+- レクチャーモード終了時（`_cleanup_demo_backup_data` / `_cleanup_demo_temp_dir`）は、追跡対象やデモ関連バックアップフォルダを片付けて練習データを残さないようにする。
+
+### 6. スレッド・UI安全性
 - ファイル検索・一括置換の重い処理は `threading.Thread(..., daemon=True)` と `self.stop_event` で非同期実行し、UI更新は `self._safe_ui_after()` 経由でメインスレッドに委譲する。
 
 ## コーディング・更新ルール（厳守事項）
 
 1. **バージョニング規則（4桁表記: `メジャー.マイナー.ビルド.リビジョン`）**
-   - 軽微な修正・微調整: 4桁目を `+1`（例: `1.2.0.0` → `1.2.0.1`）
-   - まとまったバグ修正・小改善: 3桁目を `+1`、4桁目を `0` に戻す（例: `1.2.1.0`）
-   - 機能追加: 2桁目を `+1`、3・4桁目を `0` に戻す（例: `1.3.0.0`）
+   - 軽微な修正・微調整: 4桁目を `+1`（例: `1.4.0.0` → `1.4.0.1`）
+   - まとまったバグ修正・小改善: 3桁目を `+1`、4桁目を `0` に戻す（例: `1.4.1.0`）
+   - 機能追加: 2桁目を `+1`、3・4桁目を `0` に戻す（例: `1.5.0.0`）
    - 大規模な仕様変更・刷新: 1桁目を `+1`、下位桁をすべて `0` に戻す（例: `2.0.0.0`）
    - コード先頭コメントおよび `show_about_dialog()` 内のバージョン表記を更新し、コメントアウト内に変更理由と日付（`YYYY-MM-DD`）を1行で記載する。
 
